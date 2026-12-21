@@ -101,6 +101,8 @@ namespace AppVolumeHotkeys
     {
         public int Step = 5;
         public bool DarkMode = true;
+        public bool SafeProtectEnabled = true;
+        public int MasterCapPercent = 60;
         public Dictionary<AudioGroup, int> GroupVolumes = new Dictionary<AudioGroup, int>
         {
             { AudioGroup.Game, 100 },
@@ -160,6 +162,8 @@ namespace AppVolumeHotkeys
                 var sb = new StringBuilder();
                 sb.AppendLine("Step=" + Step);
                 sb.AppendLine("DarkMode=" + (DarkMode ? "1" : "0"));
+                sb.AppendLine("SafeProtect=" + (SafeProtectEnabled ? "1" : "0"));
+                sb.AppendLine("MasterCap=" + MasterCapPercent);
                 sb.AppendLine("GameVol=" + GroupVolumes[AudioGroup.Game]);
                 sb.AppendLine("MediaVol=" + GroupVolumes[AudioGroup.Media]);
                 sb.AppendLine("ChatVol=" + GroupVolumes[AudioGroup.Chat]);
@@ -193,6 +197,8 @@ namespace AppVolumeHotkeys
                         if (int.TryParse(v, out s) && s >= 1 && s <= 25) cfg.Step = s;
                     }
                     else if (k == "DarkMode") cfg.DarkMode = (v != "0");
+                    else if (k == "SafeProtect") cfg.SafeProtectEnabled = (v != "0");
+                    else if (k == "MasterCap") { int x; if (int.TryParse(v, out x)) cfg.MasterCapPercent = Math.Max(20, Math.Min(100, x)); }
                     else if (k == "GameVol") { int x; if (int.TryParse(v, out x)) cfg.GroupVolumes[AudioGroup.Game] = Math.Max(0, Math.Min(100, x)); }
                     else if (k == "MediaVol") { int x; if (int.TryParse(v, out x)) cfg.GroupVolumes[AudioGroup.Media] = Math.Max(0, Math.Min(100, x)); }
                     else if (k == "ChatVol") { int x; if (int.TryParse(v, out x)) cfg.GroupVolumes[AudioGroup.Chat] = Math.Max(0, Math.Min(100, x)); }
@@ -276,6 +282,15 @@ namespace AppVolumeHotkeys
             [PreserveSig] int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
             [PreserveSig] int OpenPropertyStore(int stgmAccess, out IPropertyStore ppProperties);
             [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string ppstrId);
+        }
+
+        [Guid("C02216F6-8C67-4B5B-9D00-D008E73E0064"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IAudioMeterInformation
+        {
+            [PreserveSig] int GetPeakValue(out float pfPeak);
+            [PreserveSig] int GetMeteringChannelCount(out int pnChannelCount);
+            [PreserveSig] int GetChannelsPeakValues(int u32ChannelCount, [Out, MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 0)] float[] afPeakValues);
+            [PreserveSig] int QueryHardwareSupport(out int pdwHardwareSupportMask);
         }
 
         [Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -542,6 +557,85 @@ namespace AppVolumeHotkeys
             }
         }
 
+        public static float GetMasterPeak()
+        {
+            IMMDeviceEnumerator enumerator = null;
+            IMMDevice dev = null;
+            try
+            {
+                enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumerator());
+                if (enumerator.GetDefaultAudioEndpoint(0, 1, out dev) != 0 || dev == null) return 0f;
+                Guid iidMeter = typeof(IAudioMeterInformation).GUID;
+                object oMeter;
+                if (dev.Activate(ref iidMeter, 23, IntPtr.Zero, out oMeter) == 0 && oMeter != null)
+                {
+                    var meter = (IAudioMeterInformation)oMeter;
+                    try
+                    {
+                        float peak;
+                        if (meter.GetPeakValue(out peak) == 0) return peak;
+                    }
+                    finally { Marshal.ReleaseComObject(meter); }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (dev != null) Marshal.ReleaseComObject(dev);
+                if (enumerator != null) Marshal.ReleaseComObject(enumerator);
+            }
+            return 0f;
+        }
+
+        public static void FadeMasterTo(int targetPercent)
+        {
+            int target = Math.Max(0, Math.Min(100, targetPercent));
+            SetMasterVolume(0, false);
+            if (target <= 0) return;
+            const int steps = 8;
+            for (int i = 1; i <= steps; i++)
+            {
+                float t = (float)i / steps;
+                float eased = 1f - (1f - t) * (1f - t);
+                int v = (int)Math.Round(target * eased);
+                SetMasterVolume(v, false);
+                Thread.Sleep(22);
+            }
+        }
+
+        public static void FadeProcessAudio(string processName, int targetPercent, bool targetMuted)
+        {
+            if (targetMuted || targetPercent <= 0)
+            {
+                SetProcessAudio(processName, targetPercent, targetMuted);
+                return;
+            }
+            SetProcessAudio(processName, 0, false);
+            const int steps = 8;
+            for (int i = 1; i <= steps; i++)
+            {
+                float t = (float)i / steps;
+                float eased = 1f - (1f - t) * (1f - t);
+                SetProcessAudio(processName, (int)Math.Round(targetPercent * eased), false);
+                Thread.Sleep(22);
+            }
+        }
+
+        public static void FadeGroupUnmute(AppConfig cfg, AudioGroup group, int targetPercent)
+        {
+            int target = Math.Max(0, Math.Min(100, targetPercent));
+            AdjustGroup(cfg, group, 0, false, 0);
+            if (target <= 0) return;
+            const int steps = 8;
+            for (int i = 1; i <= steps; i++)
+            {
+                float t = (float)i / steps;
+                float eased = 1f - (1f - t) * (1f - t);
+                AdjustGroup(cfg, group, 0, false, (int)Math.Round(target * eased));
+                Thread.Sleep(22);
+            }
+        }
+
         public static void SetProcessAudio(string processName, int volumePercent, bool isMuted)
         {
             var raw = CollectSessions();
@@ -656,6 +750,7 @@ namespace AppVolumeHotkeys
         private readonly System.Windows.Forms.Timer _animTimer;
         public Color AccentColor { get; set; }
         public ThemePalette Theme { get; set; }
+        public int CapMarkerPercent { get; set; }
         public event EventHandler ValueChanged;
 
         public int Value
@@ -684,6 +779,7 @@ namespace AppVolumeHotkeys
         {
             this.DoubleBuffered = true;
             this.Height = 32;
+            this.CapMarkerPercent = 100;
             this.Cursor = Cursors.Hand;
             this.AccentColor = Color.FromArgb(10, 132, 255);
             this.SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.UserPaint | ControlStyles.SupportsTransparentBackColor, true);
@@ -774,6 +870,13 @@ namespace AppVolumeHotkeys
                 using (var fillPath = GfxHelper.RoundRect(new RectangleF(pad, trackY, fillW, trackH), 3f))
                 using (var fillBrush = new SolidBrush(fillCol))
                     g.FillPath(fillBrush, fillPath);
+            }
+
+            if (CapMarkerPercent > 0 && CapMarkerPercent < 100)
+            {
+                float capX = pad + trackW * (CapMarkerPercent / 100f);
+                using (var capPen = new Pen(Color.FromArgb(220, 239, 68, 68), 2f))
+                    g.DrawLine(capPen, capX, trackY - 5f, capX, trackY + trackH + 5f);
             }
 
             float thumbSize = _dragging ? 22f : 20f;
@@ -961,6 +1064,90 @@ namespace AppVolumeHotkeys
                         g.DrawString(Items[i], Font, tb, r, sf);
                 }
             }
+        }
+    }
+
+    class AppleSwitch : Control
+    {
+        public ThemePalette Theme { get; set; }
+        private bool _checked = true;
+        private float _anim = 1f;
+        private readonly System.Windows.Forms.Timer _timer;
+        public event EventHandler CheckedChanged;
+
+        public bool Checked
+        {
+            get { return _checked; }
+            set
+            {
+                if (_checked != value)
+                {
+                    _checked = value;
+                    if (!_timer.Enabled) _timer.Start();
+                    if (CheckedChanged != null) CheckedChanged(this, EventArgs.Empty);
+                }
+            }
+        }
+
+        public void SetCheckedSilent(bool value)
+        {
+            _checked = value;
+            _anim = value ? 1f : 0f;
+            _timer.Stop();
+            Invalidate();
+        }
+
+        public AppleSwitch()
+        {
+            this.DoubleBuffered = true;
+            this.Size = new Size(44, 24);
+            this.Cursor = Cursors.Hand;
+            this.SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.UserPaint | ControlStyles.SupportsTransparentBackColor, true);
+            this.BackColor = Color.Transparent;
+            _timer = new System.Windows.Forms.Timer { Interval = 15 };
+            _timer.Tick += (s, e) =>
+            {
+                float target = _checked ? 1f : 0f;
+                float diff = target - _anim;
+                if (Math.Abs(diff) < 0.02f) { _anim = target; _timer.Stop(); }
+                else _anim += diff * 0.30f;
+                Invalidate();
+            };
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _timer != null) _timer.Dispose();
+            base.Dispose(disposing);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left) Checked = !Checked;
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (Theme == null) return;
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Color offCol = Theme.IsDark ? Color.FromArgb(57, 57, 61) : Color.FromArgb(220, 220, 226);
+            Color onCol = Theme.Green;
+            int r = (int)(offCol.R + (onCol.R - offCol.R) * _anim);
+            int gr = (int)(offCol.G + (onCol.G - offCol.G) * _anim);
+            int b = (int)(offCol.B + (onCol.B - offCol.B) * _anim);
+
+            using (var bgPath = GfxHelper.RoundRect(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), (Height - 1.5f) / 2f))
+            using (var bgBrush = new SolidBrush(Color.FromArgb(r, gr, b)))
+                g.FillPath(bgBrush, bgPath);
+
+            float knob = Height - 4f;
+            float x = 2f + _anim * (Width - knob - 4f);
+            using (var sh = new SolidBrush(Color.FromArgb(40, 0, 0, 0)))
+                g.FillEllipse(sh, x, 2.8f, knob, knob);
+            using (var kb = new SolidBrush(Color.White))
+                g.FillEllipse(kb, x, 2f, knob, knob);
         }
     }
 
@@ -1283,7 +1470,13 @@ namespace AppVolumeHotkeys
         private readonly Label _masterPctLabel;
         private readonly AppleSlider _masterSlider;
         private readonly AppleButton _masterMuteBtn;
+        private readonly AppleSwitch _safeSwitch;
+        private readonly Label _safeLabel;
+        private readonly AppleButton _capBtn;
+        private readonly Label _limiterStatusLabel;
         private bool _masterMuted = false;
+        public Action OnSafeSettingsChanged;
+        public Action<int> OnUserMasterAdjusted;
 
         private readonly Panel _cardsContainer;
         private readonly AppleScrollPanel _appsScrollPanel;
@@ -1303,6 +1496,7 @@ namespace AppVolumeHotkeys
         private bool _hasQueuedMaster = false;
         private int _queuedMasterVol = 0;
         private bool _queuedMasterMute = false;
+        private bool _queuedMasterFade = false;
         private volatile bool _workerRunning = true;
         private bool _updatingUi = false;
 
@@ -1313,8 +1507,8 @@ namespace AppVolumeHotkeys
             _theme = _cfg.DarkMode ? ThemePalette.Dark() : ThemePalette.Light();
 
             this.Text = "快捷聲源混音器";
-            this.Size = new Size(650, 650);
-            this.MinimumSize = new Size(600, 560);
+            this.Size = new Size(650, 680);
+            this.MinimumSize = new Size(600, 590);
             this.StartPosition = FormStartPosition.CenterScreen;
             this.DoubleBuffered = true;
             this.Font = new Font("Microsoft JhengHei UI", 9.5f);
@@ -1355,7 +1549,18 @@ namespace AppVolumeHotkeys
                         if (!doMaster && !grp.HasValue) break;
                         try
                         {
-                            if (doMaster) AudioSessionEngine.SetMasterVolume(mVol, mMute);
+                            if (doMaster)
+                            {
+                                if (!mMute && _queuedMasterFade)
+                                {
+                                    _queuedMasterFade = false;
+                                    AudioSessionEngine.FadeMasterTo(mVol);
+                                }
+                                else
+                                {
+                                    AudioSessionEngine.SetMasterVolume(mVol, mMute);
+                                }
+                            }
                             else if (grp.HasValue) _onGroupControl(grp.Value, 0, false, val);
                         }
                         catch { }
@@ -1412,8 +1617,8 @@ namespace AppVolumeHotkeys
                 _themeSegment.Location = new Point(_btnRefresh.Left - _themeSegment.Width - 10, 20);
             };
 
-            // Master Global Volume Bar
-            _masterContainer = new Panel { Dock = DockStyle.Top, Height = 86, Padding = new Padding(20, 4, 20, 8) };
+            // Master Global Volume Bar + Anti-Ear-Blast Protection Bar
+            _masterContainer = new Panel { Dock = DockStyle.Top, Height = 122, Padding = new Padding(20, 4, 20, 8) };
             _masterCard = new AppleCard { Dock = DockStyle.Fill, Radius = 16, Theme = _theme };
             _masterTitleLabel = new Label
             {
@@ -1429,13 +1634,14 @@ namespace AppVolumeHotkeys
                 Text = "Ctrl + Num+ / Num- · Num0 靜音",
                 Font = new Font("Microsoft JhengHei UI", 8f),
                 BackColor = Color.Transparent,
-                Location = new Point(16, 40),
-                Size = new Size(210, 20)
+                Location = new Point(16, 38),
+                Size = new Size(192, 20)
             };
             _masterSlider = new AppleSlider
             {
                 Height = 34,
                 AccentColor = Color.FromArgb(255, 159, 10),
+                CapMarkerPercent = _cfg.SafeProtectEnabled ? _cfg.MasterCapPercent : 100,
                 Theme = _theme
             };
             _masterPctLabel = new Label
@@ -1453,51 +1659,127 @@ namespace AppVolumeHotkeys
                 Theme = _theme
             };
 
+            _safeSwitch = new AppleSwitch { Theme = _theme };
+            _safeSwitch.SetCheckedSilent(_cfg.SafeProtectEnabled);
+            _safeLabel = new Label
+            {
+                Text = "防爆音保護（峰值壓限＋漸入）",
+                Font = new Font("Microsoft JhengHei UI", 8.5f, FontStyle.Bold),
+                BackColor = Color.Transparent,
+                AutoSize = true
+            };
+            _capBtn = new AppleButton
+            {
+                Text = "上限 " + _cfg.MasterCapPercent + "%",
+                Size = new Size(88, 26),
+                Font = new Font("Microsoft JhengHei UI", 8.3f, FontStyle.Bold),
+                Theme = _theme
+            };
+            _limiterStatusLabel = new Label
+            {
+                Text = _cfg.SafeProtectEnabled ? "監控保護中" : "已停用",
+                Font = new Font("Microsoft JhengHei UI", 8.3f),
+                BackColor = Color.Transparent,
+                Size = new Size(124, 22),
+                TextAlign = ContentAlignment.MiddleRight
+            };
+
+            _safeSwitch.CheckedChanged += (s, e) =>
+            {
+                _cfg.SafeProtectEnabled = _safeSwitch.Checked;
+                _cfg.Save();
+                _masterSlider.CapMarkerPercent = _cfg.SafeProtectEnabled ? _cfg.MasterCapPercent : 100;
+                _masterSlider.Invalidate();
+                _limiterStatusLabel.Text = _cfg.SafeProtectEnabled ? "監控保護中" : "已停用";
+                _limiterStatusLabel.ForeColor = _cfg.SafeProtectEnabled ? _theme.Green : _theme.LabelSecondary;
+                if (OnSafeSettingsChanged != null) OnSafeSettingsChanged();
+            };
+
+            _capBtn.Click += (s, e) =>
+            {
+                int nextCap = _cfg.MasterCapPercent == 40 ? 60 : (_cfg.MasterCapPercent == 60 ? 80 : (_cfg.MasterCapPercent == 80 ? 100 : 40));
+                _cfg.MasterCapPercent = nextCap;
+                _cfg.Save();
+                _capBtn.Text = nextCap == 100 ? "上限 無" : ("上限 " + nextCap + "%");
+                _capBtn.Invalidate();
+                _masterSlider.CapMarkerPercent = _cfg.SafeProtectEnabled ? _cfg.MasterCapPercent : 100;
+                _masterSlider.Invalidate();
+                if (_cfg.SafeProtectEnabled && _masterSlider.Value > nextCap)
+                {
+                    _masterSlider.SetValue(nextCap, true);
+                    _masterPctLabel.Text = nextCap + "%";
+                    lock (_audioWorkerLock) { _hasQueuedMaster = true; _queuedMasterVol = nextCap; _queuedMasterMute = _masterMuted; _queuedMasterFade = false; }
+                    _audioWorkerSignal.Set();
+                }
+                if (OnSafeSettingsChanged != null) OnSafeSettingsChanged();
+            };
+
             _masterCard.Resize += (s, e) =>
             {
                 int w = _masterCard.ClientSize.Width;
-                int h = _masterCard.ClientSize.Height;
-                _masterMuteBtn.Location = new Point(w - 16 - _masterMuteBtn.Width, (h - _masterMuteBtn.Height) / 2);
-                _masterPctLabel.Location = new Point(_masterMuteBtn.Left - 8 - _masterPctLabel.Width, (h - _masterPctLabel.Height) / 2);
+                _masterMuteBtn.Location = new Point(w - 16 - _masterMuteBtn.Width, 18);
+                _masterPctLabel.Location = new Point(_masterMuteBtn.Left - 8 - _masterPctLabel.Width, 23);
                 int sliderLeft = 208;
                 int sliderRight = _masterPctLabel.Left - 8;
-                _masterSlider.Location = new Point(sliderLeft, (h - _masterSlider.Height) / 2);
+                _masterSlider.Location = new Point(sliderLeft, 18);
                 _masterSlider.Width = Math.Max(80, sliderRight - sliderLeft);
+
+                int row2Y = 70;
+                _safeSwitch.Location = new Point(16, row2Y);
+                _safeLabel.Location = new Point(68, row2Y + 4);
+                _limiterStatusLabel.Location = new Point(w - 16 - _limiterStatusLabel.Width, row2Y + 2);
+                _capBtn.Location = new Point(_limiterStatusLabel.Left - 10 - _capBtn.Width, row2Y - 1);
             };
 
             _masterSlider.ValueChanged += (s, e) =>
             {
                 if (_updatingUi) return;
                 int v = _masterSlider.Value;
+                if (_cfg.SafeProtectEnabled && v > _cfg.MasterCapPercent)
+                {
+                    v = _cfg.MasterCapPercent;
+                    _masterSlider.SetValue(v, false);
+                }
+                bool wasMuted = _masterMuted;
                 if (v > 0 && _masterMuted) _masterMuted = false;
                 _masterPctLabel.Text = v + "%";
                 _masterPctLabel.ForeColor = _theme.Label;
                 _masterMuteBtn.Text = "靜音";
                 _masterMuteBtn.IsDestructive = false;
                 _masterMuteBtn.Invalidate();
+                if (OnUserMasterAdjusted != null) OnUserMasterAdjusted(v);
                 lock (_audioWorkerLock)
                 {
                     _hasQueuedMaster = true;
                     _queuedMasterVol = v;
                     _queuedMasterMute = false;
+                    _queuedMasterFade = (wasMuted && _cfg.SafeProtectEnabled);
                 }
                 _audioWorkerSignal.Set();
             };
 
             _masterMuteBtn.Click += (s, e) =>
             {
+                bool wasMuted = _masterMuted;
                 _masterMuted = !_masterMuted;
                 int v = _masterSlider.Value;
+                if (_cfg.SafeProtectEnabled && !_masterMuted && v > _cfg.MasterCapPercent)
+                {
+                    v = _cfg.MasterCapPercent;
+                    _masterSlider.SetValue(v, true);
+                }
                 _masterPctLabel.Text = _masterMuted ? "靜音" : (v + "%");
                 _masterPctLabel.ForeColor = _masterMuted ? _theme.RedFill : _theme.Label;
                 _masterMuteBtn.Text = _masterMuted ? "取消靜音" : "靜音";
                 _masterMuteBtn.IsDestructive = _masterMuted;
                 _masterMuteBtn.Invalidate();
+                if (OnUserMasterAdjusted != null) OnUserMasterAdjusted(v);
                 lock (_audioWorkerLock)
                 {
                     _hasQueuedMaster = true;
                     _queuedMasterVol = v;
                     _queuedMasterMute = _masterMuted;
+                    _queuedMasterFade = (wasMuted && !_masterMuted && _cfg.SafeProtectEnabled);
                 }
                 _audioWorkerSignal.Set();
             };
@@ -1507,6 +1789,10 @@ namespace AppVolumeHotkeys
             _masterCard.Controls.Add(_masterSlider);
             _masterCard.Controls.Add(_masterPctLabel);
             _masterCard.Controls.Add(_masterMuteBtn);
+            _masterCard.Controls.Add(_safeSwitch);
+            _masterCard.Controls.Add(_safeLabel);
+            _masterCard.Controls.Add(_capBtn);
+            _masterCard.Controls.Add(_limiterStatusLabel);
             _masterContainer.Controls.Add(_masterCard);
 
             // 3 Group Cards
@@ -1697,6 +1983,10 @@ namespace AppVolumeHotkeys
             _masterDeviceLabel.ForeColor = _theme.LabelSecondary;
             _masterPctLabel.ForeColor = _masterMuted ? _theme.RedFill : _theme.Label;
             _masterMuteBtn.Theme = _theme; _masterMuteBtn.Invalidate();
+            _safeSwitch.Theme = _theme; _safeSwitch.Invalidate();
+            _safeLabel.ForeColor = _theme.Label;
+            _capBtn.Theme = _theme; _capBtn.Invalidate();
+            _limiterStatusLabel.ForeColor = _cfg.SafeProtectEnabled ? _theme.Green : _theme.LabelSecondary;
             _cardsContainer.BackColor = _theme.BgGrouped;
             _appsScrollPanel.BackColor = _theme.BgGrouped;
             _appsScrollPanel.ContentPanel.BackColor = _theme.BgGrouped;
@@ -1832,7 +2122,14 @@ namespace AppVolumeHotkeys
                             lblVol.ForeColor = targetMute ? _theme.RedFill : _theme.LabelSecondary;
                             ThreadPool.QueueUserWorkItem(_ =>
                             {
-                                try { AudioSessionEngine.SetProcessAudio(pName, targetVol, targetMute); } catch { }
+                                try
+                                {
+                                    if (_cfg.SafeProtectEnabled && !targetMute)
+                                        AudioSessionEngine.FadeProcessAudio(pName, targetVol, false);
+                                    else
+                                        AudioSessionEngine.SetProcessAudio(pName, targetVol, targetMute);
+                                }
+                                catch { }
                             });
                             RefreshTopCardsOnly();
                         };
@@ -1887,6 +2184,29 @@ namespace AppVolumeHotkeys
                 _audioWorkerSignal.Dispose();
             }
             base.Dispose(disposing);
+        }
+
+        public void SetLimiterActiveUi(bool active)
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            try
+            {
+                BeginInvoke((Action)(() =>
+                {
+                    if (!_cfg.SafeProtectEnabled) { _limiterStatusLabel.Text = "已停用"; _limiterStatusLabel.ForeColor = _theme.LabelSecondary; return; }
+                    if (active)
+                    {
+                        _limiterStatusLabel.Text = "⚡ 自動壓限中";
+                        _limiterStatusLabel.ForeColor = _theme.RedFill;
+                    }
+                    else
+                    {
+                        _limiterStatusLabel.Text = "監控保護中";
+                        _limiterStatusLabel.ForeColor = _theme.Green;
+                    }
+                }));
+            }
+            catch { }
         }
 
         public void SyncMasterAnimated(int pct, bool muted)
@@ -2010,6 +2330,12 @@ namespace AppVolumeHotkeys
         private bool _hkHasMasterWrite = false;
         private int _hkMasterVol = 0;
         private bool _hkMasterMute = false;
+        private bool _hkMasterFade = false;
+        private readonly object _limiterLock = new object();
+        private bool _isLimiting = false;
+        private int _preLimitMasterVol = -1;
+        private DateTime _lastPeakHit = DateTime.MinValue;
+        private DateTime _lastUserMasterChange = DateTime.MinValue;
 
         private class GroupCache
         {
@@ -2036,8 +2362,114 @@ namespace AppVolumeHotkeys
             _cfg = AppConfig.Load();
             _osd = new OsdForm();
             _mixer = new MixerForm(_cfg, ControlGroup);
+            _mixer.OnUserMasterAdjusted = (v) =>
+            {
+                lock (_limiterLock)
+                {
+                    _isLimiting = false;
+                    _preLimitMasterVol = -1;
+                    _lastUserMasterChange = DateTime.UtcNow;
+                }
+            };
+            _mixer.OnSafeSettingsChanged = () =>
+            {
+                lock (_limiterLock)
+                {
+                    _isLimiting = false;
+                    _preLimitMasterVol = -1;
+                }
+            };
             _hotkeys = new HotkeyWindow { OnHotkey = HandleHotkey };
             var failed = _hotkeys.RegisterAll();
+
+            // Dedicated MTA background Auto Peak Limiter (checks every 35ms, <0.1% CPU)
+            var limiterThread = new Thread(() =>
+            {
+                while (_hkWorkerRunning)
+                {
+                    Thread.Sleep(35);
+                    if (!_hkWorkerRunning || !_cfg.SafeProtectEnabled) continue;
+                    try
+                    {
+                        // Pause limiter briefly right after user manually adjusts master volume
+                        DateTime lastUser;
+                        lock (_limiterLock) lastUser = _lastUserMasterChange;
+                        if ((DateTime.UtcNow - lastUser).TotalMilliseconds < 350) continue;
+
+                        var m = AudioSessionEngine.GetMasterVolume();
+                        if (!m.Available || m.IsMuted) continue;
+
+                        // 1. Enforce Master Volume Safety Cap
+                        if (m.VolumePercent > _cfg.MasterCapPercent)
+                        {
+                            AudioSessionEngine.SetMasterVolume(_cfg.MasterCapPercent, false);
+                            if (_mixer.Visible) _mixer.BeginInvoke((Action)(() => _mixer.SyncMasterAnimated(_cfg.MasterCapPercent, false)));
+                            continue;
+                        }
+
+                        // 2. Real-time Peak Limiter (catches sudden loud spikes / ear blasts)
+                        float peak = AudioSessionEngine.GetMasterPeak();
+                        const float triggerPeak = 0.85f;
+                        const float targetPeak = 0.72f;
+
+                        if (peak > triggerPeak && m.VolumePercent > 6)
+                        {
+                            int duckVol;
+                            lock (_limiterLock)
+                            {
+                                if (!_isLimiting)
+                                {
+                                    _isLimiting = true;
+                                    _preLimitMasterVol = m.VolumePercent;
+                                }
+                                _lastPeakHit = DateTime.UtcNow;
+                                duckVol = Math.Max(6, (int)Math.Floor(m.VolumePercent * (targetPeak / peak)));
+                            }
+                            if (duckVol < m.VolumePercent)
+                            {
+                                AudioSessionEngine.SetMasterVolume(duckVol, false);
+                                if (_mixer.Visible)
+                                {
+                                    _mixer.SetLimiterActiveUi(true);
+                                    _mixer.BeginInvoke((Action)(() => _mixer.SyncMasterAnimated(duckVol, false)));
+                                }
+                            }
+                        }
+                        else
+                        {
+                            bool shouldRecover = false;
+                            int restoreTarget = -1;
+                            lock (_limiterLock)
+                            {
+                                if (_isLimiting && (DateTime.UtcNow - _lastPeakHit).TotalMilliseconds > 1100 && peak < 0.70f)
+                                {
+                                    shouldRecover = true;
+                                    restoreTarget = Math.Min(_preLimitMasterVol, _cfg.MasterCapPercent);
+                                }
+                            }
+                            if (shouldRecover && restoreTarget > 0)
+                            {
+                                int nextVol = Math.Min(restoreTarget, m.VolumePercent + 2);
+                                AudioSessionEngine.SetMasterVolume(nextVol, false);
+                                bool done = (nextVol >= restoreTarget);
+                                if (done)
+                                {
+                                    lock (_limiterLock) { _isLimiting = false; _preLimitMasterVol = -1; }
+                                }
+                                if (_mixer.Visible)
+                                {
+                                    if (done) _mixer.SetLimiterActiveUi(false);
+                                    _mixer.BeginInvoke((Action)(() => _mixer.SyncMasterAnimated(nextVol, false)));
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            });
+            limiterThread.IsBackground = true;
+            limiterThread.SetApartmentState(ApartmentState.MTA);
+            limiterThread.Start();
 
             // Dedicated MTA background thread for non-blocking hotkey volume writes
             var hkWorker = new Thread(() =>
@@ -2073,7 +2505,15 @@ namespace AppVolumeHotkeys
                         {
                             if (doMaster)
                             {
-                                AudioSessionEngine.SetMasterVolume(mVol, mMute);
+                                if (!mMute && _hkMasterFade)
+                                {
+                                    _hkMasterFade = false;
+                                    AudioSessionEngine.FadeMasterTo(mVol);
+                                }
+                                else
+                                {
+                                    AudioSessionEngine.SetMasterVolume(mVol, mMute);
+                                }
                             }
                             else
                             {
@@ -2240,17 +2680,36 @@ namespace AppVolumeHotkeys
             _masterCache.LastSynced = DateTime.UtcNow;
             if (!_masterCache.HasApps) return;
 
+            bool wasMuted = _masterCache.IsMuted;
+            bool hitCap = false;
             if (toggleMute)
             {
                 _masterCache.IsMuted = !_masterCache.IsMuted;
             }
             else
             {
-                _masterCache.VolumePercent = Math.Max(0, Math.Min(100, _masterCache.VolumePercent + delta));
+                int nextVol = Math.Max(0, Math.Min(100, _masterCache.VolumePercent + delta));
+                if (_cfg.SafeProtectEnabled && nextVol > _cfg.MasterCapPercent)
+                {
+                    nextVol = _cfg.MasterCapPercent;
+                    hitCap = true;
+                }
+                _masterCache.VolumePercent = nextVol;
                 if (delta > 0 && _masterCache.IsMuted) _masterCache.IsMuted = false;
             }
 
-            _osd.ShowGroupVolume("全域音量", _masterCache.AppNamesText, _masterCache.VolumePercent, _masterCache.IsMuted, MasterColor);
+            if (_cfg.SafeProtectEnabled && !_masterCache.IsMuted && _masterCache.VolumePercent > _cfg.MasterCapPercent)
+                _masterCache.VolumePercent = _cfg.MasterCapPercent;
+
+            lock (_limiterLock)
+            {
+                _isLimiting = false;
+                _preLimitMasterVol = -1;
+                _lastUserMasterChange = DateTime.UtcNow;
+            }
+
+            string sub = hitCap ? ("已達防爆音安全上限 (" + _cfg.MasterCapPercent + "%)") : _masterCache.AppNamesText;
+            _osd.ShowGroupVolume("全域音量", sub, _masterCache.VolumePercent, _masterCache.IsMuted, MasterColor);
             if (_mixer.Visible) _mixer.SyncMasterAnimated(_masterCache.VolumePercent, _masterCache.IsMuted);
 
             lock (_hkWorkerLock)
@@ -2258,6 +2717,7 @@ namespace AppVolumeHotkeys
                 _hkHasMasterWrite = true;
                 _hkMasterVol = _masterCache.VolumePercent;
                 _hkMasterMute = _masterCache.IsMuted;
+                _hkMasterFade = (wasMuted && !_masterCache.IsMuted && _cfg.SafeProtectEnabled);
             }
             _hkWorkerSignal.Set();
         }
