@@ -1,0 +1,1771 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace AppVolumeHotkeys
+{
+    public enum AudioGroup
+    {
+        Game,
+        Media,
+        Chat
+    }
+
+    public class ThemePalette
+    {
+        public bool IsDark;
+        public Color BgGrouped;
+        public Color BgCell;
+        public Color BgSecondary;
+        public Color Border;
+        public Color Label;
+        public Color LabelSecondary;
+        public Color AccentFill;
+        public Color AccentText;
+        public Color RedFill;
+        public Color Green;
+        public Color FillTrack;
+        public Color SegmentTrack;
+        public Color SegmentSelected;
+
+        public static ThemePalette Dark()
+        {
+            return new ThemePalette
+            {
+                IsDark = true,
+                BgGrouped = Color.FromArgb(12, 12, 14),
+                BgCell = Color.FromArgb(28, 28, 30),
+                BgSecondary = Color.FromArgb(38, 38, 42),
+                Border = Color.FromArgb(56, 56, 62),
+                Label = Color.FromArgb(255, 255, 255),
+                LabelSecondary = Color.FromArgb(165, 165, 176),
+                AccentFill = Color.FromArgb(10, 132, 255),
+                AccentText = Color.FromArgb(77, 163, 255),
+                RedFill = Color.FromArgb(215, 0, 21),
+                Green = Color.FromArgb(48, 209, 88),
+                FillTrack = Color.FromArgb(62, 62, 70),
+                SegmentTrack = Color.FromArgb(44, 44, 50),
+                SegmentSelected = Color.FromArgb(88, 88, 96)
+            };
+        }
+
+        public static ThemePalette Light()
+        {
+            return new ThemePalette
+            {
+                IsDark = false,
+                BgGrouped = Color.FromArgb(242, 242, 247),
+                BgCell = Color.FromArgb(255, 255, 255),
+                BgSecondary = Color.FromArgb(244, 244, 248),
+                Border = Color.FromArgb(216, 216, 222),
+                Label = Color.FromArgb(0, 0, 0),
+                LabelSecondary = Color.FromArgb(95, 95, 104),
+                AccentFill = Color.FromArgb(0, 113, 236),
+                AccentText = Color.FromArgb(0, 98, 206),
+                RedFill = Color.FromArgb(215, 0, 21),
+                Green = Color.FromArgb(52, 199, 89),
+                FillTrack = Color.FromArgb(216, 216, 224),
+                SegmentTrack = Color.FromArgb(230, 230, 236),
+                SegmentSelected = Color.FromArgb(255, 255, 255)
+            };
+        }
+    }
+
+    static class GfxHelper
+    {
+        public static GraphicsPath RoundRect(RectangleF r, float radius)
+        {
+            float d = radius * 2f;
+            var path = new GraphicsPath();
+            if (d > r.Width) d = r.Width;
+            if (d > r.Height) d = r.Height;
+            path.AddArc(r.X, r.Y, d, d, 180, 90);
+            path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+    }
+
+    public class AppConfig
+    {
+        public int Step = 5;
+        public bool DarkMode = true;
+        public HashSet<string> ChatApps = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "discord", "line", "teamspeak", "ts3client_win64", "ms-teams", "teams", "zoom", "skype"
+        };
+        public HashSet<string> MediaApps = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc",
+            "spotify", "vlc", "potplayermini64", "potplayermini", "mpv", "mpc-hc64",
+            "applemusic", "itunes", "foobar2000", "musicbee", "bilibili"
+        };
+        public HashSet<string> ExplicitGameApps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        private static string ConfigPath
+        {
+            get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.ini"); }
+        }
+
+        public AudioGroup GetGroup(string processName)
+        {
+            if (string.IsNullOrEmpty(processName)) return AudioGroup.Game;
+            string p = processName.Trim();
+            if (ExplicitGameApps.Contains(p)) return AudioGroup.Game;
+            if (ChatApps.Contains(p)) return AudioGroup.Chat;
+            if (MediaApps.Contains(p)) return AudioGroup.Media;
+            return AudioGroup.Game;
+        }
+
+        public void SetGroup(string processName, AudioGroup group)
+        {
+            if (string.IsNullOrEmpty(processName)) return;
+            string p = processName.Trim();
+            ChatApps.Remove(p);
+            MediaApps.Remove(p);
+            ExplicitGameApps.Remove(p);
+            if (group == AudioGroup.Chat) ChatApps.Add(p);
+            else if (group == AudioGroup.Media) MediaApps.Add(p);
+            else ExplicitGameApps.Add(p);
+            Save();
+        }
+
+        public void Save()
+        {
+            try
+            {
+                var sb = new StringBuilder();
+                sb.AppendLine("Step=" + Step);
+                sb.AppendLine("DarkMode=" + (DarkMode ? "1" : "0"));
+                sb.AppendLine("Chat=" + string.Join(",", ChatApps.OrderBy(x => x)));
+                sb.AppendLine("Media=" + string.Join(",", MediaApps.OrderBy(x => x)));
+                sb.AppendLine("Game=" + string.Join(",", ExplicitGameApps.OrderBy(x => x)));
+                File.WriteAllText(ConfigPath, sb.ToString(), Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        public static AppConfig Load()
+        {
+            var cfg = new AppConfig();
+            try
+            {
+                if (!File.Exists(ConfigPath)) { cfg.Save(); return cfg; }
+                foreach (string rawLine in File.ReadAllLines(ConfigPath, Encoding.UTF8))
+                {
+                    string line = rawLine.Trim();
+                    int idx = line.IndexOf('=');
+                    if (idx <= 0) continue;
+                    string k = line.Substring(0, idx).Trim();
+                    string v = line.Substring(idx + 1).Trim();
+                    if (k == "Step")
+                    {
+                        int s;
+                        if (int.TryParse(v, out s) && s >= 1 && s <= 25) cfg.Step = s;
+                    }
+                    else if (k == "DarkMode") cfg.DarkMode = (v != "0");
+                    else if (k == "Chat") cfg.ChatApps = ParseList(v);
+                    else if (k == "Media") cfg.MediaApps = ParseList(v);
+                    else if (k == "Game") cfg.ExplicitGameApps = ParseList(v);
+                }
+            }
+            catch { }
+            return cfg;
+        }
+
+        private static HashSet<string> ParseList(string csv)
+        {
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrEmpty(csv)) return set;
+            foreach (string item in csv.Split(','))
+            {
+                string t = item.Trim();
+                if (t.Length > 0) set.Add(t);
+            }
+            return set;
+        }
+    }
+
+    public class SessionInfo
+    {
+        public string ProcessName;
+        public int VolumePercent;
+        public bool IsMuted;
+        public AudioGroup Group;
+    }
+
+    public class GroupAdjustResult
+    {
+        public bool HasApps;
+        public int VolumePercent;
+        public bool IsMuted;
+        public List<string> AppNames = new List<string>();
+    }
+
+    static class AudioSessionEngine
+    {
+        [Guid("BCDE0395-E52F-467C-8E3D-C4579291692E"), ComImport]
+        private class MMDeviceEnumerator { }
+
+        [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IMMDeviceEnumerator
+        {
+            [PreserveSig] int EnumAudioEndpoints(int dataFlow, int dwStateMask, out IMMDeviceCollection ppDevices);
+            [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppDevice);
+        }
+
+        [Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IMMDeviceCollection
+        {
+            [PreserveSig] int GetCount(out uint pcDevices);
+            [PreserveSig] int Item(uint nDevice, out IMMDevice ppDevice);
+        }
+
+        [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IMMDevice
+        {
+            [PreserveSig] int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
+            [PreserveSig] int OpenPropertyStore(int stgmAccess, out IntPtr ppProperties);
+            [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string ppstrId);
+        }
+
+        [Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IAudioSessionManager2
+        {
+            int NotImpl1();
+            int NotImpl2();
+            [PreserveSig] int GetSessionEnumerator(out IAudioSessionEnumerator SessionEnum);
+        }
+
+        [Guid("E2F5BB11-0570-40CA-ACDD-3AA01277DEE8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IAudioSessionEnumerator
+        {
+            [PreserveSig] int GetCount(out int SessionCount);
+            [PreserveSig] int GetSession(int SessionCount, out IAudioSessionControl Session);
+        }
+
+        [Guid("F4B1A599-7266-4319-A8CA-E70ACB11E8CD"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IAudioSessionControl
+        {
+            [PreserveSig] int GetState(out int pRetVal);
+            int NotImpl2(); int NotImpl3(); int NotImpl4(); int NotImpl5();
+            int NotImpl6(); int NotImpl7(); int NotImpl8(); int NotImpl9();
+        }
+
+        [Guid("bfb7ff88-7239-4fc9-8fa2-07c950be9c6d"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IAudioSessionControl2
+        {
+            [PreserveSig] int GetState(out int pRetVal);
+            int NotImpl2(); int NotImpl3(); int NotImpl4(); int NotImpl5();
+            int NotImpl6(); int NotImpl7(); int NotImpl8(); int NotImpl9();
+            [PreserveSig] int GetSessionIdentifier([MarshalAs(UnmanagedType.LPWStr)] out string pRetVal);
+            [PreserveSig] int GetSessionInstanceIdentifier([MarshalAs(UnmanagedType.LPWStr)] out string pRetVal);
+            [PreserveSig] int GetProcessId(out uint pRetVal);
+            [PreserveSig] int IsSystemSoundsSession();
+            [PreserveSig] int SetDuckingPreference(bool optOut);
+        }
+
+        [Guid("87CE5498-68D6-44E5-9215-6DA47EF883D8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface ISimpleAudioVolume
+        {
+            [PreserveSig] int SetMasterVolume(float fLevel, ref Guid EventContext);
+            [PreserveSig] int GetMasterVolume(out float pfLevel);
+            [PreserveSig] int SetMute(bool bMute, ref Guid EventContext);
+            [PreserveSig] int GetMute(out bool pbMute);
+        }
+
+        private class RawSession
+        {
+            public string ProcessName;
+            public int State;
+            public ISimpleAudioVolume Volume;
+            public object ComOwner;
+        }
+
+        private static List<RawSession> CollectSessions()
+        {
+            var list = new List<RawSession>();
+            IMMDeviceEnumerator enumerator = null;
+            IMMDeviceCollection devices = null;
+            try
+            {
+                enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumerator());
+                if (enumerator.EnumAudioEndpoints(0, 1, out devices) != 0 || devices == null) return list;
+
+                uint devCount;
+                devices.GetCount(out devCount);
+                Guid iidMgr = typeof(IAudioSessionManager2).GUID;
+
+                for (uint d = 0; d < devCount; d++)
+                {
+                    IMMDevice dev = null;
+                    IAudioSessionManager2 mgr = null;
+                    IAudioSessionEnumerator sEnum = null;
+                    try
+                    {
+                        if (devices.Item(d, out dev) != 0 || dev == null) continue;
+                        object oMgr;
+                        if (dev.Activate(ref iidMgr, 23, IntPtr.Zero, out oMgr) != 0 || oMgr == null) continue;
+                        mgr = (IAudioSessionManager2)oMgr;
+                        if (mgr.GetSessionEnumerator(out sEnum) != 0 || sEnum == null) continue;
+
+                        int sCount;
+                        sEnum.GetCount(out sCount);
+                        for (int i = 0; i < sCount; i++)
+                        {
+                            IAudioSessionControl ctl = null;
+                            if (sEnum.GetSession(i, out ctl) != 0 || ctl == null) continue;
+                            var ctl2 = ctl as IAudioSessionControl2;
+                            var vol = ctl as ISimpleAudioVolume;
+                            if (ctl2 == null || vol == null) { Marshal.ReleaseComObject(ctl); continue; }
+                            if (ctl2.IsSystemSoundsSession() == 0) { Marshal.ReleaseComObject(ctl); continue; }
+                            int state = 0;
+                            ctl.GetState(out state);
+                            if (state == 2) { Marshal.ReleaseComObject(ctl); continue; }
+                            uint pid = 0;
+                            ctl2.GetProcessId(out pid);
+                            if (pid == 0) { Marshal.ReleaseComObject(ctl); continue; }
+
+                            string pName = "";
+                            try { using (var proc = Process.GetProcessById((int)pid)) pName = proc.ProcessName; }
+                            catch { Marshal.ReleaseComObject(ctl); continue; }
+
+                            if (string.IsNullOrEmpty(pName) || pName.Equals("AppVolumeHotkeys", StringComparison.OrdinalIgnoreCase))
+                            {
+                                Marshal.ReleaseComObject(ctl);
+                                continue;
+                            }
+                            list.Add(new RawSession { ProcessName = pName, State = state, Volume = vol, ComOwner = ctl });
+                        }
+                    }
+                    finally
+                    {
+                        if (sEnum != null) Marshal.ReleaseComObject(sEnum);
+                        if (mgr != null) Marshal.ReleaseComObject(mgr);
+                        if (dev != null) Marshal.ReleaseComObject(dev);
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (devices != null) Marshal.ReleaseComObject(devices);
+                if (enumerator != null) Marshal.ReleaseComObject(enumerator);
+            }
+            return list;
+        }
+
+        private static void ReleaseAll(List<RawSession> sessions)
+        {
+            foreach (var s in sessions) { try { Marshal.ReleaseComObject(s.ComOwner); } catch { } }
+        }
+
+        public static List<SessionInfo> GetActiveApps(AppConfig cfg)
+        {
+            var raw = CollectSessions();
+            var map = new Dictionary<string, SessionInfo>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                foreach (var s in raw.OrderByDescending(x => x.State))
+                {
+                    if (map.ContainsKey(s.ProcessName)) continue;
+                    float v = 1f; bool m = false;
+                    s.Volume.GetMasterVolume(out v);
+                    s.Volume.GetMute(out m);
+                    map[s.ProcessName] = new SessionInfo
+                    {
+                        ProcessName = s.ProcessName,
+                        VolumePercent = (int)Math.Round(v * 100f),
+                        IsMuted = m,
+                        Group = cfg.GetGroup(s.ProcessName)
+                    };
+                }
+            }
+            finally { ReleaseAll(raw); }
+            return map.Values.OrderBy(x => x.ProcessName, StringComparer.OrdinalIgnoreCase).ToList();
+        }
+
+        public static GroupAdjustResult AdjustGroup(AppConfig cfg, AudioGroup group, int deltaPercent, bool toggleMute, int? absolutePercent = null)
+        {
+            var raw = CollectSessions();
+            var result = new GroupAdjustResult();
+            try
+            {
+                var matched = raw.Where(s => cfg.GetGroup(s.ProcessName) == group).ToList();
+                if (matched.Count == 0) { result.HasApps = false; return result; }
+
+                var primary = matched.OrderByDescending(x => x.State).First();
+                float curVol = 1f; bool curMute = false;
+                primary.Volume.GetMasterVolume(out curVol);
+                primary.Volume.GetMute(out curMute);
+
+                int targetPct = (int)Math.Round(curVol * 100f);
+                bool targetMute = curMute;
+
+                if (toggleMute) targetMute = !curMute;
+                else if (absolutePercent.HasValue)
+                {
+                    targetPct = Math.Max(0, Math.Min(100, absolutePercent.Value));
+                    if (targetPct > 0 && targetMute) targetMute = false;
+                }
+                else
+                {
+                    targetPct = Math.Max(0, Math.Min(100, targetPct + deltaPercent));
+                    if (deltaPercent > 0 && targetMute) targetMute = false;
+                }
+
+                Guid ctx = Guid.Empty;
+                var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var s in matched)
+                {
+                    if (toggleMute) s.Volume.SetMute(targetMute, ref ctx);
+                    else
+                    {
+                        s.Volume.SetMasterVolume(targetPct / 100f, ref ctx);
+                        if (deltaPercent > 0 || (absolutePercent.HasValue && absolutePercent.Value > 0))
+                            s.Volume.SetMute(false, ref ctx);
+                    }
+                    names.Add(s.ProcessName);
+                }
+
+                result.HasApps = true;
+                result.VolumePercent = targetPct;
+                result.IsMuted = targetMute;
+                result.AppNames = names.OrderBy(x => x).ToList();
+                return result;
+            }
+            finally { ReleaseAll(raw); }
+        }
+    }
+
+    /* =========================================================================
+       Custom Apple HIG Controls (60fps double-buffered GDI+)
+       ========================================================================= */
+    class AppleCard : Panel
+    {
+        public ThemePalette Theme { get; set; }
+        public int Radius { get; set; }
+        public bool UseSecondaryBg { get; set; }
+
+        public AppleCard()
+        {
+            this.DoubleBuffered = true;
+            this.Radius = 16;
+            this.SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (Theme == null) return;
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Parent != null ? Parent.BackColor : Theme.BgGrouped);
+
+            var rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+            using (var path = GfxHelper.RoundRect(rect, Radius))
+            using (var bg = new SolidBrush(UseSecondaryBg ? Theme.BgSecondary : Theme.BgCell))
+            using (var border = new Pen(Theme.Border, 1f))
+            {
+                g.FillPath(bg, path);
+                g.DrawPath(border, path);
+            }
+        }
+    }
+
+    class AppleSlider : Control
+    {
+        private int _value = 80;
+        private bool _dragging = false;
+        public Color AccentColor { get; set; }
+        public ThemePalette Theme { get; set; }
+        public event EventHandler ValueChanged;
+
+        public int Value
+        {
+            get { return _value; }
+            set
+            {
+                int clamped = Math.Max(0, Math.Min(100, value));
+                if (_value != clamped)
+                {
+                    _value = clamped;
+                    Invalidate();
+                }
+            }
+        }
+
+        public AppleSlider()
+        {
+            this.DoubleBuffered = true;
+            this.Height = 32;
+            this.Cursor = Cursors.Hand;
+            this.AccentColor = Color.FromArgb(10, 132, 255);
+            this.SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.UserPaint | ControlStyles.SupportsTransparentBackColor, true);
+            this.BackColor = Color.Transparent;
+        }
+
+        private void UpdateFromMouse(int x)
+        {
+            if (!Enabled) return;
+            int pad = 12;
+            int usable = Math.Max(1, Width - pad * 2);
+            int pct = (int)Math.Round((x - pad) * 100.0 / usable);
+            pct = Math.Max(0, Math.Min(100, pct));
+            if (pct != _value)
+            {
+                _value = pct;
+                Invalidate();
+                if (ValueChanged != null) ValueChanged(this, EventArgs.Empty);
+            }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left && Enabled)
+            {
+                _dragging = true;
+                Capture = true;
+                UpdateFromMouse(e.X);
+            }
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            if (_dragging) UpdateFromMouse(e.X);
+            base.OnMouseMove(e);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (_dragging) { _dragging = false; Capture = false; Invalidate(); }
+            base.OnMouseUp(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (Theme == null) return;
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+
+            int pad = 12;
+            float trackH = 6f;
+            float trackY = (Height - trackH) / 2f;
+            float trackW = Width - pad * 2;
+
+            using (var bgPath = GfxHelper.RoundRect(new RectangleF(pad, trackY, trackW, trackH), 3f))
+            using (var bgBrush = new SolidBrush(Theme.FillTrack))
+                g.FillPath(bgBrush, bgPath);
+
+            float fillW = trackW * (_value / 100f);
+            if (fillW > 2f)
+            {
+                Color fillCol = Enabled ? AccentColor : Color.FromArgb(110, 110, 120);
+                using (var fillPath = GfxHelper.RoundRect(new RectangleF(pad, trackY, fillW, trackH), 3f))
+                using (var fillBrush = new SolidBrush(fillCol))
+                    g.FillPath(fillBrush, fillPath);
+            }
+
+            float thumbSize = _dragging ? 22f : 20f;
+            float thumbX = pad + fillW - thumbSize / 2f;
+            float thumbY = (Height - thumbSize) / 2f;
+
+            using (var shadow = new SolidBrush(Color.FromArgb(45, 0, 0, 0)))
+                g.FillEllipse(shadow, thumbX, thumbY + 1.5f, thumbSize, thumbSize);
+            using (var thumbBrush = new SolidBrush(Enabled ? Color.White : Color.FromArgb(180, 180, 185)))
+                g.FillEllipse(thumbBrush, thumbX, thumbY, thumbSize, thumbSize);
+            using (var thumbBorder = new Pen(Color.FromArgb(40, 0, 0, 0), 0.8f))
+                g.DrawEllipse(thumbBorder, thumbX, thumbY, thumbSize, thumbSize);
+        }
+    }
+
+    class AppleButton : Control
+    {
+        public ThemePalette Theme { get; set; }
+        public bool IsProminent { get; set; }
+        public bool IsDestructive { get; set; }
+        private bool _hover = false;
+        private bool _down = false;
+
+        public AppleButton()
+        {
+            this.DoubleBuffered = true;
+            this.Height = 36;
+            this.Cursor = Cursors.Hand;
+            this.Font = new Font("Microsoft JhengHei UI", 9.5f, FontStyle.Bold);
+            this.SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.UserPaint | ControlStyles.SupportsTransparentBackColor, true);
+            this.BackColor = Color.Transparent;
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { _hover = false; _down = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { _down = true; Invalidate(); base.OnMouseDown(e); }
+        protected override void OnMouseUp(MouseEventArgs e) { _down = false; Invalidate(); base.OnMouseUp(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (Theme == null) return;
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            Color bg, fg;
+            if (IsDestructive)
+            {
+                bg = Theme.RedFill;
+                fg = Color.White;
+            }
+            else if (IsProminent)
+            {
+                bg = Theme.AccentFill;
+                fg = Color.White;
+            }
+            else
+            {
+                bg = Theme.SegmentTrack;
+                fg = Theme.Label;
+            }
+
+            if (_down) bg = ControlPaint.Dark(bg, 0.08f);
+            else if (_hover) bg = Theme.IsDark ? ControlPaint.Light(bg, 0.08f) : ControlPaint.Dark(bg, 0.04f);
+
+            var rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+            using (var path = GfxHelper.RoundRect(rect, 10f))
+            using (var brush = new SolidBrush(bg))
+            {
+                g.FillPath(brush, path);
+            }
+
+            using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+            using (var textBrush = new SolidBrush(fg))
+            {
+                g.DrawString(Text, Font, textBrush, rect, sf);
+            }
+        }
+    }
+
+    class AppleSegmented : Control
+    {
+        public string[] Items { get; set; }
+        public ThemePalette Theme { get; set; }
+        private int _selectedIndex = 0;
+        private float _animIndex = 0f;
+        private readonly System.Windows.Forms.Timer _animTimer;
+        public event EventHandler SelectedIndexChanged;
+
+        public int SelectedIndex
+        {
+            get { return _selectedIndex; }
+            set { SetSelectedIndex(value, true); }
+        }
+
+        public void SetSelectedIndex(int value, bool animate)
+        {
+            if (Items == null || Items.Length == 0) return;
+            int v = Math.Max(0, Math.Min(Items.Length - 1, value));
+            bool changed = (_selectedIndex != v);
+            _selectedIndex = v;
+
+            if (!animate)
+            {
+                _animIndex = v;
+                _animTimer.Stop();
+                Invalidate();
+            }
+            else if (Math.Abs(_animIndex - _selectedIndex) > 0.005f)
+            {
+                if (!_animTimer.Enabled) _animTimer.Start();
+            }
+
+            if (changed && SelectedIndexChanged != null)
+                SelectedIndexChanged(this, EventArgs.Empty);
+        }
+
+        public AppleSegmented(params string[] items)
+        {
+            Items = items;
+            this.DoubleBuffered = true;
+            this.Height = 32;
+            this.Cursor = Cursors.Hand;
+            this.Font = new Font("Microsoft JhengHei UI", 8.8f, FontStyle.Bold);
+            this.SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.UserPaint | ControlStyles.SupportsTransparentBackColor, true);
+            this.BackColor = Color.Transparent;
+
+            _animTimer = new System.Windows.Forms.Timer { Interval = 15 };
+            _animTimer.Tick += (s, e) =>
+            {
+                float diff = _selectedIndex - _animIndex;
+                if (Math.Abs(diff) < 0.015f)
+                {
+                    _animIndex = _selectedIndex;
+                    _animTimer.Stop();
+                }
+                else
+                {
+                    _animIndex += diff * 0.28f; // smooth ease-out glide
+                }
+                Invalidate();
+            };
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _animTimer != null) _animTimer.Dispose();
+            base.Dispose(disposing);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left && Items != null && Items.Length > 0)
+            {
+                int idx = (int)Math.Floor(e.X / (Width / (double)Items.Length));
+                SetSelectedIndex(idx, true);
+            }
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (Theme == null || Items == null || Items.Length == 0) return;
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            using (var trackPath = GfxHelper.RoundRect(new RectangleF(0, 0, Width - 1, Height - 1), 9f))
+            using (var trackBrush = new SolidBrush(Theme.SegmentTrack))
+                g.FillPath(trackBrush, trackPath);
+
+            float itemW = (Width - 6f) / Items.Length;
+            float selX = 3f + _animIndex * itemW;
+            using (var selPath = GfxHelper.RoundRect(new RectangleF(selX, 3f, itemW, Height - 7f), 7f))
+            using (var selBrush = new SolidBrush(Theme.SegmentSelected))
+                g.FillPath(selBrush, selPath);
+
+            using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+            {
+                for (int i = 0; i < Items.Length; i++)
+                {
+                    var r = new RectangleF(3f + i * itemW, 0, itemW, Height);
+                    Color c = (i == _selectedIndex) ? Theme.Label : Theme.LabelSecondary;
+                    using (var tb = new SolidBrush(c))
+                        g.DrawString(Items[i], Font, tb, r, sf);
+                }
+            }
+        }
+    }
+
+    class AppleScrollPanel : Panel
+    {
+        public ThemePalette Theme { get; set; }
+        public readonly Panel ContentPanel;
+        private int _scrollY = 0;
+        private int _maxScroll = 0;
+        private bool _draggingThumb = false;
+        private int _dragStartY = 0;
+        private int _dragStartScroll = 0;
+
+        public AppleScrollPanel()
+        {
+            this.DoubleBuffered = true;
+            this.SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
+            ContentPanel = new Panel { Location = new Point(0, 0), Width = 400, Height = 100 };
+            this.Controls.Add(ContentPanel);
+            this.MouseWheel += (s, e) => ScrollBy(-e.Delta / 2);
+            ContentPanel.MouseWheel += (s, e) => ScrollBy(-e.Delta / 2);
+        }
+
+        public void SetContentHeight(int h)
+        {
+            ContentPanel.Width = Math.Max(100, this.ClientSize.Width - 14);
+            ContentPanel.Height = Math.Max(this.ClientSize.Height, h);
+            RecalcScroll();
+        }
+
+        public void BindWheelRecursive(Control c)
+        {
+            c.MouseWheel += (s, e) => ScrollBy(-e.Delta / 2);
+            foreach (Control child in c.Controls) BindWheelRecursive(child);
+        }
+
+        private void RecalcScroll()
+        {
+            _maxScroll = Math.Max(0, ContentPanel.Height - this.ClientSize.Height);
+            if (_scrollY > _maxScroll) _scrollY = _maxScroll;
+            if (_scrollY < 0) _scrollY = 0;
+            ContentPanel.Top = -_scrollY;
+            Invalidate();
+        }
+
+        private void ScrollBy(int delta)
+        {
+            if (_maxScroll <= 0) return;
+            int next = Math.Max(0, Math.Min(_maxScroll, _scrollY + delta));
+            if (next != _scrollY)
+            {
+                _scrollY = next;
+                ContentPanel.Top = -_scrollY;
+                Invalidate();
+            }
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            ContentPanel.Width = Math.Max(100, this.ClientSize.Width - 14);
+            RecalcScroll();
+        }
+
+        private RectangleF GetThumbRect()
+        {
+            if (_maxScroll <= 0 || ContentPanel.Height <= 0) return RectangleF.Empty;
+            float trackH = this.ClientSize.Height - 16f;
+            float ratio = (float)this.ClientSize.Height / ContentPanel.Height;
+            float thumbH = Math.Max(32f, trackH * ratio);
+            float thumbY = 8f + (trackH - thumbH) * (_scrollY / (float)_maxScroll);
+            return new RectangleF(this.ClientSize.Width - 10f, thumbY, 6f, thumbH);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            var thumb = GetThumbRect();
+            if (!thumb.IsEmpty && e.X >= this.ClientSize.Width - 16)
+            {
+                _draggingThumb = true;
+                _dragStartY = e.Y;
+                _dragStartScroll = _scrollY;
+                Capture = true;
+            }
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            if (_draggingThumb && _maxScroll > 0)
+            {
+                var thumb = GetThumbRect();
+                float trackH = Math.Max(1f, (this.ClientSize.Height - 16f) - thumb.Height);
+                int dy = e.Y - _dragStartY;
+                int next = _dragStartScroll + (int)Math.Round(dy * (_maxScroll / trackH));
+                _scrollY = Math.Max(0, Math.Min(_maxScroll, next));
+                ContentPanel.Top = -_scrollY;
+                Invalidate();
+            }
+            base.OnMouseMove(e);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (_draggingThumb) { _draggingThumb = false; Capture = false; Invalidate(); }
+            base.OnMouseUp(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            if (Theme == null || _maxScroll <= 0) return;
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            var thumb = GetThumbRect();
+            if (thumb.IsEmpty) return;
+
+            Color thumbColor = Theme.IsDark
+                ? (_draggingThumb ? Color.FromArgb(145, 145, 156) : Color.FromArgb(88, 88, 98))
+                : (_draggingThumb ? Color.FromArgb(140, 140, 150) : Color.FromArgb(190, 190, 200));
+
+            using (var path = GfxHelper.RoundRect(thumb, 3f))
+            using (var brush = new SolidBrush(thumbColor))
+                g.FillPath(brush, path);
+        }
+    }
+
+    /* =========================================================================
+       Floating Apple HIG OSD (No-Activate, Rounded, Crisp)
+       ========================================================================= */
+    class OsdForm : Form
+    {
+        private string _title = "";
+        private string _apps = "";
+        private string _rightText = "";
+        private int _percent = 0;
+        private bool _isMuted = false;
+        private bool _isWarning = false;
+        private Color _accent = Color.FromArgb(10, 132, 255);
+        private readonly System.Windows.Forms.Timer _hideTimer;
+
+        private const int WS_EX_NOACTIVATE = 0x08000000;
+        private const int WS_EX_TOPMOST = 0x00000008;
+        private const int WS_EX_TOOLWINDOW = 0x00000080;
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+        private const int SW_SHOWNOACTIVATE = 4;
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+                return cp;
+            }
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        public OsdForm()
+        {
+            this.FormBorderStyle = FormBorderStyle.None;
+            this.StartPosition = FormStartPosition.Manual;
+            this.Size = new Size(326, 88);
+            this.BackColor = Color.FromArgb(24, 24, 28);
+            this.Opacity = 0.94;
+            this.DoubleBuffered = true;
+            this.TopMost = true;
+            this.ShowInTaskbar = false;
+
+            _hideTimer = new System.Windows.Forms.Timer { Interval = 1500 };
+            _hideTimer.Tick += (s, e) => { _hideTimer.Stop(); this.Hide(); };
+
+            using (var path = GfxHelper.RoundRect(new RectangleF(0, 0, this.Width, this.Height), 18))
+                this.Region = new Region(path);
+        }
+
+        public void ShowGroupVolume(string title, string appsText, int percent, bool isMuted, Color accent)
+        {
+            _title = title;
+            _apps = appsText;
+            _rightText = isMuted ? "已靜音" : (percent + "%");
+            _percent = percent;
+            _isMuted = isMuted;
+            _isWarning = false;
+            _accent = isMuted ? Color.FromArgb(215, 0, 21) : accent;
+            Popup();
+        }
+
+        public void ShowEmpty(string title, Color accent)
+        {
+            _title = title;
+            _apps = "目前沒有此分類的發聲程式";
+            _rightText = "--";
+            _percent = 0;
+            _isMuted = false;
+            _isWarning = true;
+            _accent = accent;
+            Popup();
+        }
+
+        private void Popup()
+        {
+            Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+            this.Location = new Point(wa.Left + (wa.Width - this.Width) / 2, wa.Bottom - this.Height - 48);
+            this.Invalidate();
+            ShowWindow(this.Handle, SW_SHOWNOACTIVATE);
+            _hideTimer.Stop();
+            _hideTimer.Start();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            using (Pen borderPen = new Pen(Color.FromArgb(64, 64, 74), 1.2f))
+            using (GraphicsPath borderPath = GfxHelper.RoundRect(new RectangleF(0.5f, 0.5f, this.Width - 1.5f, this.Height - 1.5f), 17.5f))
+                g.DrawPath(borderPen, borderPath);
+
+            using (Font titleFont = new Font("Microsoft JhengHei UI", 10.5f, FontStyle.Bold))
+            using (Font subFont = new Font("Microsoft JhengHei UI", 8.5f))
+            using (Brush textBrush = new SolidBrush(Color.FromArgb(248, 248, 252)))
+            using (Brush subBrush = new SolidBrush(Color.FromArgb(165, 165, 178)))
+            using (Brush accentBrush = new SolidBrush(_accent))
+            {
+                g.DrawString(_title, titleFont, textBrush, new PointF(18, 13));
+                SizeF valSize = g.MeasureString(_rightText, titleFont);
+                g.DrawString(_rightText, titleFont, _isMuted ? accentBrush : textBrush, new PointF(this.Width - valSize.Width - 18, 13));
+
+                string clippedApps = _apps.Length > 34 ? (_apps.Substring(0, 33) + "…") : _apps;
+                g.DrawString(clippedApps, subFont, subBrush, new PointF(18, 36));
+            }
+
+            if (!_isWarning)
+            {
+                RectangleF barBg = new RectangleF(18, 60, this.Width - 36, 9);
+                using (Brush bgBrush = new SolidBrush(Color.FromArgb(52, 52, 60)))
+                using (GraphicsPath bgPath = GfxHelper.RoundRect(barBg, 4.5f))
+                    g.FillPath(bgBrush, bgPath);
+
+                float fillW = barBg.Width * (_percent / 100f);
+                if (fillW > 0)
+                {
+                    if (fillW < 9f) fillW = 9f;
+                    RectangleF barFill = new RectangleF(barBg.X, barBg.Y, fillW, barBg.Height);
+                    using (Brush fillBrush = new SolidBrush(_accent))
+                    using (GraphicsPath fillPath = GfxHelper.RoundRect(barFill, 4.5f))
+                        g.FillPath(fillBrush, fillPath);
+                }
+            }
+        }
+    }
+
+    /* =========================================================================
+       Apple HIG Native Desktop Mixer Window
+       ========================================================================= */
+    class MixerForm : Form
+    {
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        private readonly AppConfig _cfg;
+        private readonly Action<AudioGroup, int, bool, int?> _onGroupControl;
+        private ThemePalette _theme;
+
+        private readonly Panel _headerPanel;
+        private readonly Label _titleLabel;
+        private readonly Label _subtitleLabel;
+        private readonly AppleSegmented _themeSegment;
+        private readonly AppleButton _btnRefresh;
+
+        private readonly Panel _cardsContainer;
+        private readonly AppleScrollPanel _appsScrollPanel;
+        private readonly Label _listHeaderLabel;
+
+        private readonly Dictionary<AudioGroup, AppleCard> _cards = new Dictionary<AudioGroup, AppleCard>();
+        private readonly Dictionary<AudioGroup, AppleSlider> _sliders = new Dictionary<AudioGroup, AppleSlider>();
+        private readonly Dictionary<AudioGroup, Label> _pctLabels = new Dictionary<AudioGroup, Label>();
+        private readonly Dictionary<AudioGroup, Label> _hintLabels = new Dictionary<AudioGroup, Label>();
+        private readonly Dictionary<AudioGroup, AppleButton> _muteButtons = new Dictionary<AudioGroup, AppleButton>();
+        private readonly Dictionary<string, Label> _rowVolLabels = new Dictionary<string, Label>(StringComparer.OrdinalIgnoreCase);
+
+        private readonly object _audioWorkerLock = new object();
+        private readonly AutoResetEvent _audioWorkerSignal = new AutoResetEvent(false);
+        private AudioGroup? _queuedGroup = null;
+        private int _queuedVolume = 0;
+        private volatile bool _workerRunning = true;
+        private bool _updatingUi = false;
+
+        public MixerForm(AppConfig cfg, Action<AudioGroup, int, bool, int?> onGroupControl)
+        {
+            _cfg = cfg;
+            _onGroupControl = onGroupControl;
+            _theme = _cfg.DarkMode ? ThemePalette.Dark() : ThemePalette.Light();
+
+            this.Text = "快捷聲源混音器";
+            this.Size = new Size(640, 560);
+            this.MinimumSize = new Size(600, 480);
+            this.StartPosition = FormStartPosition.CenterScreen;
+            this.DoubleBuffered = true;
+            this.Font = new Font("Microsoft JhengHei UI", 9.5f);
+            this.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? CreateAppIcon();
+
+            // Dedicated MTA background worker thread for zero-lag audio volume writes
+            var worker = new Thread(() =>
+            {
+                while (_workerRunning)
+                {
+                    _audioWorkerSignal.WaitOne();
+                    if (!_workerRunning) break;
+                    while (_workerRunning)
+                    {
+                        AudioGroup? grp;
+                        int val;
+                        lock (_audioWorkerLock)
+                        {
+                            grp = _queuedGroup;
+                            val = _queuedVolume;
+                            _queuedGroup = null;
+                        }
+                        if (!grp.HasValue) break;
+                        try { _onGroupControl(grp.Value, 0, false, val); } catch { }
+                    }
+                }
+            });
+            worker.IsBackground = true;
+            worker.SetApartmentState(ApartmentState.MTA);
+            worker.Start();
+
+            // Top Header
+            _headerPanel = new Panel { Dock = DockStyle.Top, Height = 74, Padding = new Padding(20, 14, 20, 8) };
+            _titleLabel = new Label
+            {
+                Text = "快捷聲源混音器",
+                Font = new Font("Microsoft JhengHei UI", 16f, FontStyle.Bold),
+                Location = new Point(20, 12),
+                AutoSize = true
+            };
+            _subtitleLabel = new Label
+            {
+                Text = "免虛擬音效卡 · 三軌固定快捷鍵同時生效",
+                Font = new Font("Microsoft JhengHei UI", 8.8f),
+                Location = new Point(22, 44),
+                AutoSize = true
+            };
+            _themeSegment = new AppleSegmented("淺色", "深色")
+            {
+                Size = new Size(104, 32)
+            };
+            _themeSegment.SetSelectedIndex(_cfg.DarkMode ? 1 : 0, false);
+            _themeSegment.SelectedIndexChanged += (s, e) =>
+            {
+                _cfg.DarkMode = (_themeSegment.SelectedIndex == 1);
+                _cfg.Save();
+                ApplyTheme();
+                RefreshData();
+            };
+
+            _btnRefresh = new AppleButton
+            {
+                Text = "重新整理",
+                Size = new Size(88, 32)
+            };
+            _btnRefresh.Click += (s, e) => RefreshData();
+
+            _headerPanel.Controls.Add(_titleLabel);
+            _headerPanel.Controls.Add(_subtitleLabel);
+            _headerPanel.Controls.Add(_themeSegment);
+            _headerPanel.Controls.Add(_btnRefresh);
+            _headerPanel.Resize += (s, e) =>
+            {
+                _btnRefresh.Location = new Point(_headerPanel.ClientSize.Width - _btnRefresh.Width - 20, 20);
+                _themeSegment.Location = new Point(_btnRefresh.Left - _themeSegment.Width - 10, 20);
+            };
+
+            // 3 Group Cards
+            _cardsContainer = new Panel { Dock = DockStyle.Top, Height = 192, Padding = new Padding(14, 6, 14, 10) };
+            var grid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1 };
+            grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33f));
+            grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33f));
+            grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33f));
+
+            grid.Controls.Add(CreateGroupCard(AudioGroup.Game, "遊戲", "Ctrl + Num4 / 1 · 7靜音", Color.FromArgb(10, 132, 255)), 0, 0);
+            grid.Controls.Add(CreateGroupCard(AudioGroup.Media, "媒體", "Ctrl + Num5 / 2 · 8靜音", Color.FromArgb(48, 209, 88)), 1, 0);
+            grid.Controls.Add(CreateGroupCard(AudioGroup.Chat, "聊天", "Ctrl + Num6 / 3 · 9靜音", Color.FromArgb(167, 139, 250)), 2, 0);
+            _cardsContainer.Controls.Add(grid);
+
+            // Section Title
+            var listTitleBar = new Panel { Dock = DockStyle.Top, Height = 32, Padding = new Padding(22, 6, 20, 4) };
+            _listHeaderLabel = new Label
+            {
+                Text = "發聲中的應用程式（點擊膠囊一鍵分類）",
+                Font = new Font("Microsoft JhengHei UI", 9f, FontStyle.Bold),
+                Dock = DockStyle.Fill
+            };
+            listTitleBar.Controls.Add(_listHeaderLabel);
+
+            // App List Panel (Custom macOS-style Dark/Light Scrollbar)
+            _appsScrollPanel = new AppleScrollPanel { Dock = DockStyle.Fill, Theme = _theme };
+
+            this.Controls.Add(_appsScrollPanel);
+            this.Controls.Add(listTitleBar);
+            this.Controls.Add(_cardsContainer);
+            this.Controls.Add(_headerPanel);
+
+            this.HandleCreated += (s, e) => UpdateTitleBarTheme();
+            this.FormClosing += (s, e) =>
+            {
+                if (e.CloseReason == CloseReason.UserClosing)
+                {
+                    e.Cancel = true;
+                    this.Hide();
+                }
+            };
+
+            ApplyTheme();
+        }
+
+        private Icon CreateAppIcon()
+        {
+            using (var bmp = new Bitmap(32, 32))
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(Color.Transparent);
+                using (var path = GfxHelper.RoundRect(new RectangleF(1, 1, 30, 30), 8))
+                using (var bg = new SolidBrush(Color.FromArgb(10, 132, 255)))
+                    g.FillPath(bg, path);
+                using (var bar = new SolidBrush(Color.White))
+                {
+                    g.FillRectangle(bar, 8, 15, 4, 10);
+                    g.FillRectangle(bar, 14, 9, 4, 16);
+                    g.FillRectangle(bar, 20, 12, 4, 13);
+                }
+                return Icon.FromHandle(bmp.GetHicon());
+            }
+        }
+
+        private void UpdateTitleBarTheme()
+        {
+            try
+            {
+                int useDark = _theme.IsDark ? 1 : 0;
+                DwmSetWindowAttribute(this.Handle, 20, ref useDark, sizeof(int));
+            }
+            catch { }
+        }
+
+        private AppleCard CreateGroupCard(AudioGroup group, string title, string hotkeyHint, Color accent)
+        {
+            var card = new AppleCard { Dock = DockStyle.Fill, Margin = new Padding(6), Padding = new Padding(14), Theme = _theme };
+
+            var lblTitle = new Label
+            {
+                Text = title,
+                Font = new Font("Microsoft JhengHei UI", 12.5f, FontStyle.Bold),
+                ForeColor = accent,
+                BackColor = Color.Transparent,
+                Location = new Point(14, 12),
+                AutoSize = true
+            };
+
+            var lblPct = new Label
+            {
+                Text = "--%",
+                Font = new Font("Microsoft JhengHei UI", 11.5f, FontStyle.Bold),
+                BackColor = Color.Transparent,
+                Location = new Point(112, 13),
+                Size = new Size(64, 24),
+                TextAlign = ContentAlignment.MiddleRight,
+                Anchor = AnchorStyles.Top | AnchorStyles.Right
+            };
+
+            var lblHint = new Label
+            {
+                Text = hotkeyHint,
+                Font = new Font("Microsoft JhengHei UI", 8f),
+                BackColor = Color.Transparent,
+                Location = new Point(14, 42),
+                AutoSize = true
+            };
+
+            var slider = new AppleSlider
+            {
+                Location = new Point(6, 70),
+                Size = new Size(172, 34),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                AccentColor = accent,
+                Theme = _theme
+            };
+            slider.ValueChanged += (s, e) =>
+            {
+                if (_updatingUi) return;
+                int v = slider.Value;
+                lblPct.Text = v + "%";
+                UpdateRowVolumeLabels(group, v, false);
+                lock (_audioWorkerLock)
+                {
+                    _queuedGroup = group;
+                    _queuedVolume = v;
+                }
+                _audioWorkerSignal.Set();
+            };
+
+            var btnMute = new AppleButton
+            {
+                Text = "靜音",
+                Location = new Point(14, 118),
+                Size = new Size(156, 36),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                Theme = _theme
+            };
+            btnMute.Click += (s, e) =>
+            {
+                _onGroupControl(group, 0, true, null);
+                RefreshData();
+            };
+
+            card.Controls.Add(lblTitle);
+            card.Controls.Add(lblPct);
+            card.Controls.Add(lblHint);
+            card.Controls.Add(slider);
+            card.Controls.Add(btnMute);
+
+            _cards[group] = card;
+            _sliders[group] = slider;
+            _pctLabels[group] = lblPct;
+            _hintLabels[group] = lblHint;
+            _muteButtons[group] = btnMute;
+            return card;
+        }
+
+        private void ApplyTheme()
+        {
+            _theme = _cfg.DarkMode ? ThemePalette.Dark() : ThemePalette.Light();
+            this.BackColor = _theme.BgGrouped;
+            this.ForeColor = _theme.Label;
+            _headerPanel.BackColor = _theme.BgGrouped;
+            _cardsContainer.BackColor = _theme.BgGrouped;
+            _appsScrollPanel.BackColor = _theme.BgGrouped;
+            _appsScrollPanel.ContentPanel.BackColor = _theme.BgGrouped;
+            _appsScrollPanel.Theme = _theme;
+            _appsScrollPanel.Invalidate();
+
+            _titleLabel.ForeColor = _theme.Label;
+            _subtitleLabel.ForeColor = _theme.LabelSecondary;
+            _listHeaderLabel.ForeColor = _theme.LabelSecondary;
+
+            _themeSegment.Theme = _theme; _themeSegment.Invalidate();
+            _btnRefresh.Theme = _theme; _btnRefresh.Invalidate();
+
+            foreach (AudioGroup g in new[] { AudioGroup.Game, AudioGroup.Media, AudioGroup.Chat })
+            {
+                _cards[g].Theme = _theme; _cards[g].Invalidate();
+                _sliders[g].Theme = _theme; _sliders[g].Invalidate();
+                _pctLabels[g].ForeColor = _theme.Label;
+                _hintLabels[g].ForeColor = _theme.LabelSecondary;
+                _muteButtons[g].Theme = _theme; _muteButtons[g].Invalidate();
+            }
+
+            if (IsHandleCreated) UpdateTitleBarTheme();
+        }
+
+        public void RefreshData()
+        {
+            _updatingUi = true;
+            try
+            {
+                var apps = AudioSessionEngine.GetActiveApps(_cfg);
+
+                foreach (AudioGroup g in new[] { AudioGroup.Game, AudioGroup.Media, AudioGroup.Chat })
+                {
+                    var grpApps = apps.Where(a => a.Group == g).ToList();
+                    if (grpApps.Count > 0)
+                    {
+                        var first = grpApps[0];
+                        _sliders[g].Enabled = true;
+                        _sliders[g].Value = first.VolumePercent;
+                        _pctLabels[g].Text = first.IsMuted ? "靜音" : (first.VolumePercent + "%");
+                        _pctLabels[g].ForeColor = first.IsMuted ? _theme.RedFill : _theme.Label;
+                        _muteButtons[g].Text = first.IsMuted ? "取消靜音" : "靜音";
+                        _muteButtons[g].IsDestructive = first.IsMuted;
+                        _muteButtons[g].Invalidate();
+                    }
+                    else
+                    {
+                        _sliders[g].Enabled = false;
+                        _sliders[g].Value = 0;
+                        _pctLabels[g].Text = "無程式";
+                        _pctLabels[g].ForeColor = _theme.LabelSecondary;
+                        _muteButtons[g].Text = "靜音";
+                        _muteButtons[g].IsDestructive = false;
+                        _muteButtons[g].Invalidate();
+                    }
+                }
+
+                var container = _appsScrollPanel.ContentPanel;
+                container.SuspendLayout();
+                container.Controls.Clear();
+                _rowVolLabels.Clear();
+
+                if (apps.Count == 0)
+                {
+                    container.Controls.Add(new Label
+                    {
+                        Text = "目前沒有偵測到正在發聲的應用程式。",
+                        ForeColor = _theme.LabelSecondary,
+                        AutoSize = true,
+                        Location = new Point(22, 12)
+                    });
+                    _appsScrollPanel.SetContentHeight(60);
+                }
+                else
+                {
+                    int y = 4;
+                    int rowW = Math.Max(460, _appsScrollPanel.ClientSize.Width - 40);
+                    foreach (var app in apps)
+                    {
+                        var row = new AppleCard
+                        {
+                            Location = new Point(20, y),
+                            Size = new Size(rowW, 50),
+                            Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                            Radius = 12,
+                            Theme = _theme
+                        };
+
+                        var lblName = new Label
+                        {
+                            Text = app.ProcessName,
+                            Font = new Font("Microsoft JhengHei UI", 10f, FontStyle.Bold),
+                            ForeColor = _theme.Label,
+                            BackColor = Color.Transparent,
+                            Location = new Point(16, 14),
+                            AutoSize = true
+                        };
+
+                        var lblVol = new Label
+                        {
+                            Text = app.IsMuted ? "已靜音" : (app.VolumePercent + "%"),
+                            Font = new Font("Microsoft JhengHei UI", 9.5f, FontStyle.Bold),
+                            ForeColor = app.IsMuted ? _theme.RedFill : _theme.LabelSecondary,
+                            BackColor = Color.Transparent,
+                            Location = new Point(rowW - 238, 15),
+                            Size = new Size(64, 22),
+                            TextAlign = ContentAlignment.MiddleRight,
+                            Anchor = AnchorStyles.Top | AnchorStyles.Right
+                        };
+
+                        var seg = new AppleSegmented("遊戲", "媒體", "聊天")
+                        {
+                            Location = new Point(rowW - 164, 9),
+                            Size = new Size(150, 32),
+                            Anchor = AnchorStyles.Top | AnchorStyles.Right,
+                            Theme = _theme
+                        };
+                        seg.SetSelectedIndex(app.Group == AudioGroup.Game ? 0 : (app.Group == AudioGroup.Media ? 1 : 2), false);
+
+                        string pName = app.ProcessName;
+                        seg.SelectedIndexChanged += (s, e) =>
+                        {
+                            if (_updatingUi) return;
+                            AudioGroup newG = seg.SelectedIndex == 0 ? AudioGroup.Game : (seg.SelectedIndex == 1 ? AudioGroup.Media : AudioGroup.Chat);
+                            _cfg.SetGroup(pName, newG);
+                            RefreshTopCardsOnly();
+                        };
+
+                        row.Controls.Add(lblName);
+                        row.Controls.Add(lblVol);
+                        row.Controls.Add(seg);
+                        _rowVolLabels[app.ProcessName] = lblVol;
+                        container.Controls.Add(row);
+                        _appsScrollPanel.BindWheelRecursive(row);
+                        y += 58;
+                    }
+                    _appsScrollPanel.SetContentHeight(y + 14);
+                }
+                container.ResumeLayout();
+            }
+            finally
+            {
+                _updatingUi = false;
+            }
+        }
+
+        private void RefreshTopCardsOnly()
+        {
+            _updatingUi = true;
+            try
+            {
+                var apps = AudioSessionEngine.GetActiveApps(_cfg);
+                foreach (AudioGroup g in new[] { AudioGroup.Game, AudioGroup.Media, AudioGroup.Chat })
+                {
+                    var grpApps = apps.Where(a => a.Group == g).ToList();
+                    if (grpApps.Count > 0)
+                    {
+                        var first = grpApps[0];
+                        _sliders[g].Enabled = true;
+                        _sliders[g].Value = first.VolumePercent;
+                        _pctLabels[g].Text = first.IsMuted ? "靜音" : (first.VolumePercent + "%");
+                        _pctLabels[g].ForeColor = first.IsMuted ? _theme.RedFill : _theme.Label;
+                        _muteButtons[g].Text = first.IsMuted ? "取消靜音" : "靜音";
+                        _muteButtons[g].IsDestructive = first.IsMuted;
+                        _muteButtons[g].Invalidate();
+                    }
+                    else
+                    {
+                        _sliders[g].Enabled = false;
+                        _sliders[g].Value = 0;
+                        _pctLabels[g].Text = "無程式";
+                        _pctLabels[g].ForeColor = _theme.LabelSecondary;
+                        _muteButtons[g].Text = "靜音";
+                        _muteButtons[g].IsDestructive = false;
+                        _muteButtons[g].Invalidate();
+                    }
+                }
+            }
+            finally { _updatingUi = false; }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _workerRunning = false;
+                _audioWorkerSignal.Set();
+                _audioWorkerSignal.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        private void UpdateRowVolumeLabels(AudioGroup group, int pct, bool muted)
+        {
+            foreach (var kv in _rowVolLabels)
+            {
+                if (_cfg.GetGroup(kv.Key) == group)
+                {
+                    kv.Value.Text = muted ? "已靜音" : (pct + "%");
+                    kv.Value.ForeColor = muted ? _theme.RedFill : _theme.LabelSecondary;
+                }
+            }
+        }
+    }
+
+    class HotkeyWindow : NativeWindow, IDisposable
+    {
+        [DllImport("user32.dll")]
+        private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+        [DllImport("user32.dll")]
+        private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+        private const int WM_HOTKEY = 0x0312;
+        private const uint MOD_CONTROL = 0x0002;
+        private readonly List<int> _ids = new List<int>();
+        public Action<int> OnHotkey;
+
+        public HotkeyWindow() { this.CreateHandle(new CreateParams()); }
+
+        public List<string> RegisterAll()
+        {
+            var failed = new List<string>();
+            var map = new[]
+            {
+                Tuple.Create(1, 0x64u, "Ctrl + Num4 (遊戲+)"),
+                Tuple.Create(2, 0x61u, "Ctrl + Num1 (遊戲-)"),
+                Tuple.Create(3, 0x67u, "Ctrl + Num7 (遊戲靜音)"),
+                Tuple.Create(4, 0x65u, "Ctrl + Num5 (媒體+)"),
+                Tuple.Create(5, 0x62u, "Ctrl + Num2 (媒體-)"),
+                Tuple.Create(6, 0x68u, "Ctrl + Num8 (媒體靜音)"),
+                Tuple.Create(7, 0x66u, "Ctrl + Num6 (聊天+)"),
+                Tuple.Create(8, 0x63u, "Ctrl + Num3 (聊天-)"),
+                Tuple.Create(9, 0x69u, "Ctrl + Num9 (聊天靜音)")
+            };
+            foreach (var item in map)
+            {
+                if (RegisterHotKey(this.Handle, item.Item1, MOD_CONTROL, item.Item2)) _ids.Add(item.Item1);
+                else failed.Add(item.Item3);
+            }
+            return failed;
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_HOTKEY && OnHotkey != null) OnHotkey(m.WParam.ToInt32());
+            base.WndProc(ref m);
+        }
+
+        public void Dispose()
+        {
+            foreach (int id in _ids) UnregisterHotKey(this.Handle, id);
+            _ids.Clear();
+            this.DestroyHandle();
+        }
+    }
+
+    class TrayApp : ApplicationContext
+    {
+        private readonly AppConfig _cfg;
+        private readonly NotifyIcon _tray;
+        private readonly HotkeyWindow _hotkeys;
+        private readonly OsdForm _osd;
+        private readonly MixerForm _mixer;
+        private const string StartupRegKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+        private const string AppName = "AppVolumeHotkeys";
+
+        private static readonly Color GameColor = Color.FromArgb(10, 132, 255);
+        private static readonly Color MediaColor = Color.FromArgb(48, 209, 88);
+        private static readonly Color ChatColor = Color.FromArgb(167, 139, 250);
+
+        public TrayApp(bool showWindowOnStart)
+        {
+            _cfg = AppConfig.Load();
+            _osd = new OsdForm();
+            _mixer = new MixerForm(_cfg, ControlGroup);
+            _hotkeys = new HotkeyWindow { OnHotkey = HandleHotkey };
+            var failed = _hotkeys.RegisterAll();
+
+            _tray = new NotifyIcon
+            {
+                Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? CreateIcon(),
+                Text = "快捷聲源混音器 (遊戲 / 媒體 / 聊天)",
+                Visible = true,
+                ContextMenuStrip = BuildMenu()
+            };
+            _tray.DoubleClick += (s, e) => OpenMixer();
+
+            if (failed.Count > 0)
+            {
+                _tray.ShowBalloonTip(4000, "部分快捷鍵被其他程式佔用", string.Join("\n", failed), ToolTipIcon.Warning);
+            }
+            if (showWindowOnStart)
+            {
+                OpenMixer();
+            }
+            else if (failed.Count == 0)
+            {
+                _osd.ShowGroupVolume("快捷聲源混音器已就緒", "遊戲(4/1) · 媒體(5/2) · 聊天(6/3)", 100, false, GameColor);
+            }
+        }
+
+        private void OpenMixer()
+        {
+            _mixer.RefreshData();
+            _mixer.Show();
+            _mixer.Activate();
+        }
+
+        private Icon CreateIcon()
+        {
+            using (var bmp = new Bitmap(32, 32))
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(Color.Transparent);
+                using (var path = GfxHelper.RoundRect(new RectangleF(1, 1, 30, 30), 8))
+                using (var bg = new SolidBrush(Color.FromArgb(10, 132, 255)))
+                    g.FillPath(bg, path);
+                using (var b1 = new SolidBrush(Color.White))
+                {
+                    g.FillRectangle(b1, 8, 15, 4, 10);
+                    g.FillRectangle(b1, 14, 9, 4, 16);
+                    g.FillRectangle(b1, 20, 12, 4, 13);
+                }
+                return Icon.FromHandle(bmp.GetHicon());
+            }
+        }
+
+        private ContextMenuStrip BuildMenu()
+        {
+            var menu = new ContextMenuStrip();
+            var openItem = new ToolStripMenuItem("開啟混音器與分類設定") { Font = new Font("Microsoft JhengHei UI", 9f, FontStyle.Bold) };
+            openItem.Click += (s, e) => OpenMixer();
+
+            var showcaseItem = new ToolStripMenuItem("開啟 Apple HIG 展示頁");
+            showcaseItem.Click += (s, e) =>
+            {
+                string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "showcase", "index.html");
+                if (File.Exists(path)) Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+            };
+
+            var k1 = new ToolStripMenuItem("遊戲：Ctrl + Num4 / Num1 (Num7 靜音)") { Enabled = false };
+            var k2 = new ToolStripMenuItem("媒體：Ctrl + Num5 / Num2 (Num8 靜音)") { Enabled = false };
+            var k3 = new ToolStripMenuItem("聊天：Ctrl + Num6 / Num3 (Num9 靜音)") { Enabled = false };
+
+            var stepMenu = new ToolStripMenuItem("每次調整幅度");
+            foreach (int val in new[] { 2, 5, 10 })
+            {
+                int v = val;
+                var sub = new ToolStripMenuItem(v + "%") { Checked = (_cfg.Step == v) };
+                sub.Click += (s, e) =>
+                {
+                    _cfg.Step = v;
+                    _cfg.Save();
+                    foreach (ToolStripMenuItem item in stepMenu.DropDownItems) item.Checked = (item.Text == v + "%");
+                };
+                stepMenu.DropDownItems.Add(sub);
+            }
+
+            var startupItem = new ToolStripMenuItem("開機自動啟動") { CheckOnClick = true, Checked = IsStartupEnabled() };
+            startupItem.CheckedChanged += (s, e) => SetStartup(startupItem.Checked);
+
+            var exitItem = new ToolStripMenuItem("結束");
+            exitItem.Click += (s, e) =>
+            {
+                _tray.Visible = false;
+                _tray.Dispose();
+                _hotkeys.Dispose();
+                _osd.Dispose();
+                _mixer.Dispose();
+                Application.Exit();
+            };
+
+            menu.Items.Add(openItem);
+            menu.Items.Add(showcaseItem);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(k1);
+            menu.Items.Add(k2);
+            menu.Items.Add(k3);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(stepMenu);
+            menu.Items.Add(startupItem);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(exitItem);
+            return menu;
+        }
+
+        private void HandleHotkey(int id)
+        {
+            switch (id)
+            {
+                case 1: ControlGroup(AudioGroup.Game, +_cfg.Step, false, null); break;
+                case 2: ControlGroup(AudioGroup.Game, -_cfg.Step, false, null); break;
+                case 3: ControlGroup(AudioGroup.Game, 0, true, null); break;
+                case 4: ControlGroup(AudioGroup.Media, +_cfg.Step, false, null); break;
+                case 5: ControlGroup(AudioGroup.Media, -_cfg.Step, false, null); break;
+                case 6: ControlGroup(AudioGroup.Media, 0, true, null); break;
+                case 7: ControlGroup(AudioGroup.Chat, +_cfg.Step, false, null); break;
+                case 8: ControlGroup(AudioGroup.Chat, -_cfg.Step, false, null); break;
+                case 9: ControlGroup(AudioGroup.Chat, 0, true, null); break;
+            }
+        }
+
+        private void ControlGroup(AudioGroup group, int delta, bool toggleMute, int? absPct)
+        {
+            string label = group == AudioGroup.Game ? "遊戲" : (group == AudioGroup.Media ? "媒體" : "聊天");
+            Color color = group == AudioGroup.Game ? GameColor : (group == AudioGroup.Media ? MediaColor : ChatColor);
+
+            var res = AudioSessionEngine.AdjustGroup(_cfg, group, delta, toggleMute, absPct);
+            if (!res.HasApps)
+            {
+                if (!absPct.HasValue) _osd.ShowEmpty(label, color);
+                return;
+            }
+
+            if (!absPct.HasValue)
+            {
+                _osd.ShowGroupVolume(label, string.Join(", ", res.AppNames), res.VolumePercent, res.IsMuted, color);
+                if (_mixer.Visible) _mixer.RefreshData();
+            }
+        }
+
+        private bool IsStartupEnabled()
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(StartupRegKey, false))
+                    return key != null && key.GetValue(AppName) != null;
+            }
+            catch { return false; }
+        }
+
+        private void SetStartup(bool enable)
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(StartupRegKey, true))
+                {
+                    if (key == null) return;
+                    if (enable) key.SetValue(AppName, "\"" + Application.ExecutablePath + "\"");
+                    else key.DeleteValue(AppName, false);
+                }
+            }
+            catch { }
+        }
+    }
+
+    static class Program
+    {
+        [STAThread]
+        static void Main(string[] args)
+        {
+            bool showOnStart = args.Any(a => a.Equals("--show", StringComparison.OrdinalIgnoreCase));
+            bool createdNew;
+            using (var mutex = new Mutex(true, "AppVolumeHotkeys_SingleInstance_Mutex", out createdNew))
+            {
+                if (!createdNew) return;
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.Run(new TrayApp(showOnStart));
+            }
+        }
+    }
+}

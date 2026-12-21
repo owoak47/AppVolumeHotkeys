@@ -1,0 +1,6 @@
+# Local user settings & build artifacts
+config.ini
+selftest.txt
+*.exe
+*.pdb
+*.log
