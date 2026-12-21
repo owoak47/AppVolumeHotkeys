@@ -101,6 +101,18 @@ namespace AppVolumeHotkeys
     {
         public int Step = 5;
         public bool DarkMode = true;
+        public Dictionary<AudioGroup, int> GroupVolumes = new Dictionary<AudioGroup, int>
+        {
+            { AudioGroup.Game, 100 },
+            { AudioGroup.Media, 100 },
+            { AudioGroup.Chat, 100 }
+        };
+        public Dictionary<AudioGroup, bool> GroupMutes = new Dictionary<AudioGroup, bool>
+        {
+            { AudioGroup.Game, false },
+            { AudioGroup.Media, false },
+            { AudioGroup.Chat, false }
+        };
         public HashSet<string> ChatApps = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "discord", "line", "teamspeak", "ts3client_win64", "ms-teams", "teams", "zoom", "skype"
@@ -148,6 +160,12 @@ namespace AppVolumeHotkeys
                 var sb = new StringBuilder();
                 sb.AppendLine("Step=" + Step);
                 sb.AppendLine("DarkMode=" + (DarkMode ? "1" : "0"));
+                sb.AppendLine("GameVol=" + GroupVolumes[AudioGroup.Game]);
+                sb.AppendLine("MediaVol=" + GroupVolumes[AudioGroup.Media]);
+                sb.AppendLine("ChatVol=" + GroupVolumes[AudioGroup.Chat]);
+                sb.AppendLine("GameMute=" + (GroupMutes[AudioGroup.Game] ? "1" : "0"));
+                sb.AppendLine("MediaMute=" + (GroupMutes[AudioGroup.Media] ? "1" : "0"));
+                sb.AppendLine("ChatMute=" + (GroupMutes[AudioGroup.Chat] ? "1" : "0"));
                 sb.AppendLine("Chat=" + string.Join(",", ChatApps.OrderBy(x => x)));
                 sb.AppendLine("Media=" + string.Join(",", MediaApps.OrderBy(x => x)));
                 sb.AppendLine("Game=" + string.Join(",", ExplicitGameApps.OrderBy(x => x)));
@@ -175,6 +193,12 @@ namespace AppVolumeHotkeys
                         if (int.TryParse(v, out s) && s >= 1 && s <= 25) cfg.Step = s;
                     }
                     else if (k == "DarkMode") cfg.DarkMode = (v != "0");
+                    else if (k == "GameVol") { int x; if (int.TryParse(v, out x)) cfg.GroupVolumes[AudioGroup.Game] = Math.Max(0, Math.Min(100, x)); }
+                    else if (k == "MediaVol") { int x; if (int.TryParse(v, out x)) cfg.GroupVolumes[AudioGroup.Media] = Math.Max(0, Math.Min(100, x)); }
+                    else if (k == "ChatVol") { int x; if (int.TryParse(v, out x)) cfg.GroupVolumes[AudioGroup.Chat] = Math.Max(0, Math.Min(100, x)); }
+                    else if (k == "GameMute") cfg.GroupMutes[AudioGroup.Game] = (v == "1");
+                    else if (k == "MediaMute") cfg.GroupMutes[AudioGroup.Media] = (v == "1");
+                    else if (k == "ChatMute") cfg.GroupMutes[AudioGroup.Chat] = (v == "1");
                     else if (k == "Chat") cfg.ChatApps = ParseList(v);
                     else if (k == "Media") cfg.MediaApps = ParseList(v);
                     else if (k == "Game") cfg.ExplicitGameApps = ParseList(v);
@@ -394,6 +418,25 @@ namespace AppVolumeHotkeys
             }
             finally { ReleaseAll(raw); }
             return map.Values.OrderBy(x => x.ProcessName, StringComparer.OrdinalIgnoreCase).ToList();
+        }
+
+        public static void SetProcessAudio(string processName, int volumePercent, bool isMuted)
+        {
+            var raw = CollectSessions();
+            try
+            {
+                Guid ctx = Guid.Empty;
+                float scalar = Math.Max(0, Math.Min(100, volumePercent)) / 100f;
+                foreach (var s in raw)
+                {
+                    if (s.ProcessName.Equals(processName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        s.Volume.SetMasterVolume(scalar, ref ctx);
+                        s.Volume.SetMute(isMuted, ref ctx);
+                    }
+                }
+            }
+            finally { ReleaseAll(raw); }
         }
 
         public static GroupAdjustResult AdjustGroup(AppConfig cfg, AudioGroup group, int deltaPercent, bool toggleMute, int? absolutePercent = null)
@@ -1305,10 +1348,10 @@ namespace AppVolumeHotkeys
             var lblPct = new Label
             {
                 Text = "--%",
-                Font = new Font("Microsoft JhengHei UI", 11.5f, FontStyle.Bold),
+                Font = new Font("Microsoft JhengHei UI", 11f, FontStyle.Bold),
                 BackColor = Color.Transparent,
-                Location = new Point(112, 13),
-                Size = new Size(64, 24),
+                Location = new Point(92, 13),
+                Size = new Size(84, 24),
                 TextAlign = ContentAlignment.MiddleRight,
                 Anchor = AnchorStyles.Top | AnchorStyles.Right
             };
@@ -1330,11 +1373,26 @@ namespace AppVolumeHotkeys
                 AccentColor = accent,
                 Theme = _theme
             };
+            var btnMute = new AppleButton
+            {
+                Text = "靜音",
+                Location = new Point(14, 118),
+                Size = new Size(156, 36),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                Theme = _theme
+            };
+
             slider.ValueChanged += (s, e) =>
             {
                 if (_updatingUi) return;
                 int v = slider.Value;
+                _cfg.GroupVolumes[group] = v;
+                if (v > 0 && _cfg.GroupMutes[group]) _cfg.GroupMutes[group] = false;
                 lblPct.Text = v + "%";
+                lblPct.ForeColor = _theme.Label;
+                btnMute.Text = "靜音";
+                btnMute.IsDestructive = false;
+                btnMute.Invalidate();
                 UpdateRowVolumeLabels(group, v, false);
                 lock (_audioWorkerLock)
                 {
@@ -1344,18 +1402,14 @@ namespace AppVolumeHotkeys
                 _audioWorkerSignal.Set();
             };
 
-            var btnMute = new AppleButton
-            {
-                Text = "靜音",
-                Location = new Point(14, 118),
-                Size = new Size(156, 36),
-                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
-                Theme = _theme
-            };
             btnMute.Click += (s, e) =>
             {
+                bool nextMute = !_cfg.GroupMutes[group];
+                _cfg.GroupMutes[group] = nextMute;
+                _cfg.Save();
                 _onGroupControl(group, 0, true, null);
-                RefreshData();
+                RefreshTopCardsOnly();
+                UpdateRowVolumeLabels(group, _cfg.GroupVolumes[group], nextMute);
             };
 
             card.Controls.Add(lblTitle);
@@ -1413,27 +1467,15 @@ namespace AppVolumeHotkeys
                 foreach (AudioGroup g in new[] { AudioGroup.Game, AudioGroup.Media, AudioGroup.Chat })
                 {
                     var grpApps = apps.Where(a => a.Group == g).ToList();
-                    if (grpApps.Count > 0)
-                    {
-                        var first = grpApps[0];
-                        _sliders[g].Enabled = true;
-                        _sliders[g].Value = first.VolumePercent;
-                        _pctLabels[g].Text = first.IsMuted ? "靜音" : (first.VolumePercent + "%");
-                        _pctLabels[g].ForeColor = first.IsMuted ? _theme.RedFill : _theme.Label;
-                        _muteButtons[g].Text = first.IsMuted ? "取消靜音" : "靜音";
-                        _muteButtons[g].IsDestructive = first.IsMuted;
-                        _muteButtons[g].Invalidate();
-                    }
-                    else
-                    {
-                        _sliders[g].Enabled = false;
-                        _sliders[g].Value = 0;
-                        _pctLabels[g].Text = "無程式";
-                        _pctLabels[g].ForeColor = _theme.LabelSecondary;
-                        _muteButtons[g].Text = "靜音";
-                        _muteButtons[g].IsDestructive = false;
-                        _muteButtons[g].Invalidate();
-                    }
+                    int vol = _cfg.GroupVolumes[g];
+                    bool muted = _cfg.GroupMutes[g];
+                    _sliders[g].Enabled = true;
+                    _sliders[g].SetValue(vol, false);
+                    _pctLabels[g].Text = muted ? "靜音" : (grpApps.Count > 0 ? (vol + "%") : (vol + "% · 空"));
+                    _pctLabels[g].ForeColor = muted ? _theme.RedFill : (grpApps.Count > 0 ? _theme.Label : _theme.LabelSecondary);
+                    _muteButtons[g].Text = muted ? "取消靜音" : "靜音";
+                    _muteButtons[g].IsDestructive = muted;
+                    _muteButtons[g].Invalidate();
                 }
 
                 var container = _appsScrollPanel.ContentPanel;
@@ -1504,6 +1546,16 @@ namespace AppVolumeHotkeys
                             if (_updatingUi) return;
                             AudioGroup newG = seg.SelectedIndex == 0 ? AudioGroup.Game : (seg.SelectedIndex == 1 ? AudioGroup.Media : AudioGroup.Chat);
                             _cfg.SetGroup(pName, newG);
+
+                            // Apply target track's remembered volume & mute state to this moved app!
+                            int targetVol = _cfg.GroupVolumes[newG];
+                            bool targetMute = _cfg.GroupMutes[newG];
+                            lblVol.Text = targetMute ? "已靜音" : (targetVol + "%");
+                            lblVol.ForeColor = targetMute ? _theme.RedFill : _theme.LabelSecondary;
+                            ThreadPool.QueueUserWorkItem(_ =>
+                            {
+                                try { AudioSessionEngine.SetProcessAudio(pName, targetVol, targetMute); } catch { }
+                            });
                             RefreshTopCardsOnly();
                         };
 
@@ -1534,27 +1586,15 @@ namespace AppVolumeHotkeys
                 foreach (AudioGroup g in new[] { AudioGroup.Game, AudioGroup.Media, AudioGroup.Chat })
                 {
                     var grpApps = apps.Where(a => a.Group == g).ToList();
-                    if (grpApps.Count > 0)
-                    {
-                        var first = grpApps[0];
-                        _sliders[g].Enabled = true;
-                        _sliders[g].Value = first.VolumePercent;
-                        _pctLabels[g].Text = first.IsMuted ? "靜音" : (first.VolumePercent + "%");
-                        _pctLabels[g].ForeColor = first.IsMuted ? _theme.RedFill : _theme.Label;
-                        _muteButtons[g].Text = first.IsMuted ? "取消靜音" : "靜音";
-                        _muteButtons[g].IsDestructive = first.IsMuted;
-                        _muteButtons[g].Invalidate();
-                    }
-                    else
-                    {
-                        _sliders[g].Enabled = false;
-                        _sliders[g].Value = 0;
-                        _pctLabels[g].Text = "無程式";
-                        _pctLabels[g].ForeColor = _theme.LabelSecondary;
-                        _muteButtons[g].Text = "靜音";
-                        _muteButtons[g].IsDestructive = false;
-                        _muteButtons[g].Invalidate();
-                    }
+                    int vol = _cfg.GroupVolumes[g];
+                    bool muted = _cfg.GroupMutes[g];
+                    _sliders[g].Enabled = true;
+                    _sliders[g].SetValue(vol, true);
+                    _pctLabels[g].Text = muted ? "靜音" : (grpApps.Count > 0 ? (vol + "%") : (vol + "% · 空"));
+                    _pctLabels[g].ForeColor = muted ? _theme.RedFill : (grpApps.Count > 0 ? _theme.Label : _theme.LabelSecondary);
+                    _muteButtons[g].Text = muted ? "取消靜音" : "靜音";
+                    _muteButtons[g].IsDestructive = muted;
+                    _muteButtons[g].Invalidate();
                 }
             }
             finally { _updatingUi = false; }
@@ -1893,6 +1933,9 @@ namespace AppVolumeHotkeys
                 cache.VolumePercent = Math.Max(0, Math.Min(100, cache.VolumePercent + delta));
                 if (delta > 0 && cache.IsMuted) cache.IsMuted = false;
             }
+            _cfg.GroupVolumes[group] = cache.VolumePercent;
+            _cfg.GroupMutes[group] = cache.IsMuted;
+            _cfg.Save();
 
             // 1. Instant 0ms UI + 60fps smooth animations (never blocks WM_PAINT!)
             _osd.ShowGroupVolume(label, cache.AppNamesText, cache.VolumePercent, cache.IsMuted, color);
@@ -1909,6 +1952,11 @@ namespace AppVolumeHotkeys
         private void ControlGroup(AudioGroup group, int delta, bool toggleMute, int? absPct)
         {
             var res = AudioSessionEngine.AdjustGroup(_cfg, group, delta, toggleMute, absPct);
+            if (absPct.HasValue)
+            {
+                _cfg.GroupVolumes[group] = absPct.Value;
+                _cfg.Save();
+            }
             if (res.HasApps)
             {
                 var cache = _groupCache[group];
@@ -1917,6 +1965,8 @@ namespace AppVolumeHotkeys
                 cache.IsMuted = res.IsMuted;
                 cache.AppNamesText = string.Join(", ", res.AppNames);
                 cache.LastSynced = DateTime.UtcNow;
+                _cfg.GroupVolumes[group] = res.VolumePercent;
+                _cfg.GroupMutes[group] = res.IsMuted;
             }
         }
 
