@@ -486,7 +486,9 @@ namespace AppVolumeHotkeys
     class AppleSlider : Control
     {
         private int _value = 80;
+        private float _animValue = 80f;
         private bool _dragging = false;
+        private readonly System.Windows.Forms.Timer _animTimer;
         public Color AccentColor { get; set; }
         public ThemePalette Theme { get; set; }
         public event EventHandler ValueChanged;
@@ -494,14 +496,22 @@ namespace AppVolumeHotkeys
         public int Value
         {
             get { return _value; }
-            set
+            set { SetValue(value, false); }
+        }
+
+        public void SetValue(int value, bool animate)
+        {
+            int clamped = Math.Max(0, Math.Min(100, value));
+            _value = clamped;
+            if (!animate || _dragging)
             {
-                int clamped = Math.Max(0, Math.Min(100, value));
-                if (_value != clamped)
-                {
-                    _value = clamped;
-                    Invalidate();
-                }
+                _animValue = clamped;
+                _animTimer.Stop();
+                Invalidate();
+            }
+            else if (Math.Abs(_animValue - _value) > 0.1f)
+            {
+                if (!_animTimer.Enabled) _animTimer.Start();
             }
         }
 
@@ -513,6 +523,28 @@ namespace AppVolumeHotkeys
             this.AccentColor = Color.FromArgb(10, 132, 255);
             this.SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.UserPaint | ControlStyles.SupportsTransparentBackColor, true);
             this.BackColor = Color.Transparent;
+
+            _animTimer = new System.Windows.Forms.Timer { Interval = 15 };
+            _animTimer.Tick += (s, e) =>
+            {
+                float diff = _value - _animValue;
+                if (Math.Abs(diff) < 0.25f)
+                {
+                    _animValue = _value;
+                    _animTimer.Stop();
+                }
+                else
+                {
+                    _animValue += diff * 0.30f;
+                }
+                Invalidate();
+            };
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _animTimer != null) _animTimer.Dispose();
+            base.Dispose(disposing);
         }
 
         private void UpdateFromMouse(int x)
@@ -525,6 +557,8 @@ namespace AppVolumeHotkeys
             if (pct != _value)
             {
                 _value = pct;
+                _animValue = pct;
+                _animTimer.Stop();
                 Invalidate();
                 if (ValueChanged != null) ValueChanged(this, EventArgs.Empty);
             }
@@ -568,7 +602,7 @@ namespace AppVolumeHotkeys
             using (var bgBrush = new SolidBrush(Theme.FillTrack))
                 g.FillPath(bgBrush, bgPath);
 
-            float fillW = trackW * (_value / 100f);
+            float fillW = trackW * (_animValue / 100f);
             if (fillW > 2f)
             {
                 Color fillCol = Enabled ? AccentColor : Color.FromArgb(110, 110, 120);
@@ -897,11 +931,13 @@ namespace AppVolumeHotkeys
         private string _title = "";
         private string _apps = "";
         private string _rightText = "";
-        private int _percent = 0;
+        private int _targetPercent = 0;
+        private float _displayPercent = 0f;
         private bool _isMuted = false;
         private bool _isWarning = false;
         private Color _accent = Color.FromArgb(10, 132, 255);
         private readonly System.Windows.Forms.Timer _hideTimer;
+        private readonly System.Windows.Forms.Timer _animTimer;
 
         private const int WS_EX_NOACTIVATE = 0x08000000;
         private const int WS_EX_TOPMOST = 0x00000008;
@@ -935,22 +971,57 @@ namespace AppVolumeHotkeys
             this.ShowInTaskbar = false;
 
             _hideTimer = new System.Windows.Forms.Timer { Interval = 1500 };
-            _hideTimer.Tick += (s, e) => { _hideTimer.Stop(); this.Hide(); };
+            _hideTimer.Tick += (s, e) => { _hideTimer.Stop(); _animTimer.Stop(); this.Hide(); };
+
+            _animTimer = new System.Windows.Forms.Timer { Interval = 15 };
+            _animTimer.Tick += (s, e) =>
+            {
+                float target = _isMuted ? 0f : _targetPercent;
+                float diff = target - _displayPercent;
+                if (Math.Abs(diff) < 0.25f)
+                {
+                    _displayPercent = target;
+                    _animTimer.Stop();
+                }
+                else
+                {
+                    _displayPercent += diff * 0.32f;
+                }
+                this.Invalidate();
+            };
 
             using (var path = GfxHelper.RoundRect(new RectangleF(0, 0, this.Width, this.Height), 18))
                 this.Region = new Region(path);
         }
 
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (_hideTimer != null) _hideTimer.Dispose();
+                if (_animTimer != null) _animTimer.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
         public void ShowGroupVolume(string title, string appsText, int percent, bool isMuted, Color accent)
         {
+            bool sameGroup = this.Visible && _title == title && !_isWarning;
             _title = title;
             _apps = appsText;
             _rightText = isMuted ? "已靜音" : (percent + "%");
-            _percent = percent;
+            _targetPercent = percent;
             _isMuted = isMuted;
             _isWarning = false;
             _accent = isMuted ? Color.FromArgb(215, 0, 21) : accent;
+
+            if (!sameGroup)
+            {
+                _displayPercent = isMuted ? 0f : percent;
+            }
             Popup();
+            if (!_animTimer.Enabled) _animTimer.Start();
+            this.Update(); // Force immediate paint even under rapid WM_HOTKEY bursts
         }
 
         public void ShowEmpty(string title, Color accent)
@@ -958,19 +1029,22 @@ namespace AppVolumeHotkeys
             _title = title;
             _apps = "目前沒有此分類的發聲程式";
             _rightText = "--";
-            _percent = 0;
+            _targetPercent = 0;
+            _displayPercent = 0f;
             _isMuted = false;
             _isWarning = true;
             _accent = accent;
+            _animTimer.Stop();
             Popup();
+            this.Update();
         }
 
         private void Popup()
         {
             Rectangle wa = Screen.PrimaryScreen.WorkingArea;
             this.Location = new Point(wa.Left + (wa.Width - this.Width) / 2, wa.Bottom - this.Height - 48);
+            if (!this.Visible) ShowWindow(this.Handle, SW_SHOWNOACTIVATE);
             this.Invalidate();
-            ShowWindow(this.Handle, SW_SHOWNOACTIVATE);
             _hideTimer.Stop();
             _hideTimer.Start();
         }
@@ -1006,8 +1080,8 @@ namespace AppVolumeHotkeys
                 using (GraphicsPath bgPath = GfxHelper.RoundRect(barBg, 4.5f))
                     g.FillPath(bgBrush, bgPath);
 
-                float fillW = barBg.Width * (_percent / 100f);
-                if (fillW > 0)
+                float fillW = barBg.Width * (_displayPercent / 100f);
+                if (fillW > 0.5f)
                 {
                     if (fillW < 9f) fillW = 9f;
                     RectangleF barFill = new RectangleF(barBg.X, barBg.Y, fillW, barBg.Height);
@@ -1497,6 +1571,24 @@ namespace AppVolumeHotkeys
             base.Dispose(disposing);
         }
 
+        public void SyncGroupAnimated(AudioGroup group, int pct, bool muted)
+        {
+            if (!_sliders.ContainsKey(group)) return;
+            _updatingUi = true;
+            try
+            {
+                _sliders[group].Enabled = true;
+                _sliders[group].SetValue(pct, true);
+                _pctLabels[group].Text = muted ? "靜音" : (pct + "%");
+                _pctLabels[group].ForeColor = muted ? _theme.RedFill : _theme.Label;
+                _muteButtons[group].Text = muted ? "取消靜音" : "靜音";
+                _muteButtons[group].IsDestructive = muted;
+                _muteButtons[group].Invalidate();
+                UpdateRowVolumeLabels(group, pct, muted);
+            }
+            finally { _updatingUi = false; }
+        }
+
         private void UpdateRowVolumeLabels(AudioGroup group, int pct, bool muted)
         {
             foreach (var kv in _rowVolLabels)
@@ -1575,6 +1667,26 @@ namespace AppVolumeHotkeys
         private static readonly Color MediaColor = Color.FromArgb(48, 209, 88);
         private static readonly Color ChatColor = Color.FromArgb(167, 139, 250);
 
+        private class GroupCache
+        {
+            public bool HasApps;
+            public int VolumePercent;
+            public bool IsMuted;
+            public string AppNamesText = "";
+            public DateTime LastSynced = DateTime.MinValue;
+        }
+
+        private readonly Dictionary<AudioGroup, GroupCache> _groupCache = new Dictionary<AudioGroup, GroupCache>
+        {
+            { AudioGroup.Game, new GroupCache() },
+            { AudioGroup.Media, new GroupCache() },
+            { AudioGroup.Chat, new GroupCache() }
+        };
+        private readonly object _hkWorkerLock = new object();
+        private readonly AutoResetEvent _hkWorkerSignal = new AutoResetEvent(false);
+        private readonly Dictionary<AudioGroup, Tuple<int, bool>> _hkPendingWrites = new Dictionary<AudioGroup, Tuple<int, bool>>();
+        private volatile bool _hkWorkerRunning = true;
+
         public TrayApp(bool showWindowOnStart)
         {
             _cfg = AppConfig.Load();
@@ -1582,6 +1694,45 @@ namespace AppVolumeHotkeys
             _mixer = new MixerForm(_cfg, ControlGroup);
             _hotkeys = new HotkeyWindow { OnHotkey = HandleHotkey };
             var failed = _hotkeys.RegisterAll();
+
+            // Dedicated MTA background thread for non-blocking hotkey volume writes
+            var hkWorker = new Thread(() =>
+            {
+                while (_hkWorkerRunning)
+                {
+                    _hkWorkerSignal.WaitOne();
+                    if (!_hkWorkerRunning) break;
+                    while (_hkWorkerRunning)
+                    {
+                        KeyValuePair<AudioGroup, Tuple<int, bool>>? work = null;
+                        lock (_hkWorkerLock)
+                        {
+                            if (_hkPendingWrites.Count > 0)
+                            {
+                                var first = _hkPendingWrites.First();
+                                work = first;
+                                _hkPendingWrites.Remove(first.Key);
+                            }
+                        }
+                        if (!work.HasValue) break;
+                        try
+                        {
+                            var grp = work.Value.Key;
+                            int targetVol = work.Value.Value.Item1;
+                            bool targetMute = work.Value.Value.Item2;
+                            var res = AudioSessionEngine.AdjustGroup(_cfg, grp, 0, false, targetVol);
+                            if (res.HasApps && res.IsMuted != targetMute)
+                            {
+                                AudioSessionEngine.AdjustGroup(_cfg, grp, 0, true, null);
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            });
+            hkWorker.IsBackground = true;
+            hkWorker.SetApartmentState(ApartmentState.MTA);
+            hkWorker.Start();
 
             _tray = new NotifyIcon
             {
@@ -1670,6 +1821,8 @@ namespace AppVolumeHotkeys
             var exitItem = new ToolStripMenuItem("結束");
             exitItem.Click += (s, e) =>
             {
+                _hkWorkerRunning = false;
+                _hkWorkerSignal.Set();
                 _tray.Visible = false;
                 _tray.Dispose();
                 _hotkeys.Dispose();
@@ -1696,34 +1849,74 @@ namespace AppVolumeHotkeys
         {
             switch (id)
             {
-                case 1: ControlGroup(AudioGroup.Game, +_cfg.Step, false, null); break;
-                case 2: ControlGroup(AudioGroup.Game, -_cfg.Step, false, null); break;
-                case 3: ControlGroup(AudioGroup.Game, 0, true, null); break;
-                case 4: ControlGroup(AudioGroup.Media, +_cfg.Step, false, null); break;
-                case 5: ControlGroup(AudioGroup.Media, -_cfg.Step, false, null); break;
-                case 6: ControlGroup(AudioGroup.Media, 0, true, null); break;
-                case 7: ControlGroup(AudioGroup.Chat, +_cfg.Step, false, null); break;
-                case 8: ControlGroup(AudioGroup.Chat, -_cfg.Step, false, null); break;
-                case 9: ControlGroup(AudioGroup.Chat, 0, true, null); break;
+                case 1: HandleHotkeyFast(AudioGroup.Game, +_cfg.Step, false); break;
+                case 2: HandleHotkeyFast(AudioGroup.Game, -_cfg.Step, false); break;
+                case 3: HandleHotkeyFast(AudioGroup.Game, 0, true); break;
+                case 4: HandleHotkeyFast(AudioGroup.Media, +_cfg.Step, false); break;
+                case 5: HandleHotkeyFast(AudioGroup.Media, -_cfg.Step, false); break;
+                case 6: HandleHotkeyFast(AudioGroup.Media, 0, true); break;
+                case 7: HandleHotkeyFast(AudioGroup.Chat, +_cfg.Step, false); break;
+                case 8: HandleHotkeyFast(AudioGroup.Chat, -_cfg.Step, false); break;
+                case 9: HandleHotkeyFast(AudioGroup.Chat, 0, true); break;
             }
+        }
+
+        private void HandleHotkeyFast(AudioGroup group, int delta, bool toggleMute)
+        {
+            string label = group == AudioGroup.Game ? "遊戲" : (group == AudioGroup.Media ? "媒體" : "聊天");
+            Color color = group == AudioGroup.Game ? GameColor : (group == AudioGroup.Media ? MediaColor : ChatColor);
+            var cache = _groupCache[group];
+
+            // Refresh baseline from Windows only if stale (> 2 seconds since last hotkey)
+            if ((DateTime.UtcNow - cache.LastSynced).TotalSeconds > 2.0)
+            {
+                var snap = AudioSessionEngine.AdjustGroup(_cfg, group, 0, false, null);
+                cache.HasApps = snap.HasApps;
+                cache.VolumePercent = snap.VolumePercent;
+                cache.IsMuted = snap.IsMuted;
+                cache.AppNamesText = string.Join(", ", snap.AppNames);
+            }
+            cache.LastSynced = DateTime.UtcNow;
+
+            if (!cache.HasApps)
+            {
+                _osd.ShowEmpty(label, color);
+                return;
+            }
+
+            if (toggleMute)
+            {
+                cache.IsMuted = !cache.IsMuted;
+            }
+            else
+            {
+                cache.VolumePercent = Math.Max(0, Math.Min(100, cache.VolumePercent + delta));
+                if (delta > 0 && cache.IsMuted) cache.IsMuted = false;
+            }
+
+            // 1. Instant 0ms UI + 60fps smooth animations (never blocks WM_PAINT!)
+            _osd.ShowGroupVolume(label, cache.AppNamesText, cache.VolumePercent, cache.IsMuted, color);
+            if (_mixer.Visible) _mixer.SyncGroupAnimated(group, cache.VolumePercent, cache.IsMuted);
+
+            // 2. Enqueue actual Core Audio write on dedicated MTA background thread
+            lock (_hkWorkerLock)
+            {
+                _hkPendingWrites[group] = Tuple.Create(cache.VolumePercent, cache.IsMuted);
+            }
+            _hkWorkerSignal.Set();
         }
 
         private void ControlGroup(AudioGroup group, int delta, bool toggleMute, int? absPct)
         {
-            string label = group == AudioGroup.Game ? "遊戲" : (group == AudioGroup.Media ? "媒體" : "聊天");
-            Color color = group == AudioGroup.Game ? GameColor : (group == AudioGroup.Media ? MediaColor : ChatColor);
-
             var res = AudioSessionEngine.AdjustGroup(_cfg, group, delta, toggleMute, absPct);
-            if (!res.HasApps)
+            if (res.HasApps)
             {
-                if (!absPct.HasValue) _osd.ShowEmpty(label, color);
-                return;
-            }
-
-            if (!absPct.HasValue)
-            {
-                _osd.ShowGroupVolume(label, string.Join(", ", res.AppNames), res.VolumePercent, res.IsMuted, color);
-                if (_mixer.Visible) _mixer.RefreshData();
+                var cache = _groupCache[group];
+                cache.HasApps = true;
+                cache.VolumePercent = res.VolumePercent;
+                cache.IsMuted = res.IsMuted;
+                cache.AppNamesText = string.Join(", ", res.AppNames);
+                cache.LastSynced = DateTime.UtcNow;
             }
         }
 
