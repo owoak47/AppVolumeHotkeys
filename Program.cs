@@ -1434,9 +1434,7 @@ namespace AppVolumeHotkeys
             };
             _masterSlider = new AppleSlider
             {
-                Location = new Point(228, 20),
-                Size = new Size(210, 34),
-                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                Height = 34,
                 AccentColor = Color.FromArgb(255, 159, 10),
                 Theme = _theme
             };
@@ -1445,18 +1443,26 @@ namespace AppVolumeHotkeys
                 Text = "--%",
                 Font = new Font("Microsoft JhengHei UI", 11f, FontStyle.Bold),
                 BackColor = Color.Transparent,
-                Location = new Point(444, 24),
-                Size = new Size(58, 24),
-                TextAlign = ContentAlignment.MiddleRight,
-                Anchor = AnchorStyles.Top | AnchorStyles.Right
+                Size = new Size(56, 24),
+                TextAlign = ContentAlignment.MiddleRight
             };
             _masterMuteBtn = new AppleButton
             {
                 Text = "靜音",
-                Location = new Point(510, 19),
-                Size = new Size(78, 34),
-                Anchor = AnchorStyles.Top | AnchorStyles.Right,
+                Size = new Size(76, 34),
                 Theme = _theme
+            };
+
+            _masterCard.Resize += (s, e) =>
+            {
+                int w = _masterCard.ClientSize.Width;
+                int h = _masterCard.ClientSize.Height;
+                _masterMuteBtn.Location = new Point(w - 16 - _masterMuteBtn.Width, (h - _masterMuteBtn.Height) / 2);
+                _masterPctLabel.Location = new Point(_masterMuteBtn.Left - 8 - _masterPctLabel.Width, (h - _masterPctLabel.Height) / 2);
+                int sliderLeft = 208;
+                int sliderRight = _masterPctLabel.Left - 8;
+                _masterSlider.Location = new Point(sliderLeft, (h - _masterSlider.Height) / 2);
+                _masterSlider.Width = Math.Max(80, sliderRight - sliderLeft);
             };
 
             _masterSlider.ValueChanged += (s, e) =>
@@ -1596,10 +1602,8 @@ namespace AppVolumeHotkeys
                 Text = "--%",
                 Font = new Font("Microsoft JhengHei UI", 11f, FontStyle.Bold),
                 BackColor = Color.Transparent,
-                Location = new Point(92, 13),
                 Size = new Size(84, 24),
-                TextAlign = ContentAlignment.MiddleRight,
-                Anchor = AnchorStyles.Top | AnchorStyles.Right
+                TextAlign = ContentAlignment.MiddleRight
             };
 
             var lblHint = new Label
@@ -1613,19 +1617,28 @@ namespace AppVolumeHotkeys
 
             var slider = new AppleSlider
             {
-                Location = new Point(6, 70),
-                Size = new Size(172, 34),
-                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                Height = 34,
                 AccentColor = accent,
                 Theme = _theme
             };
             var btnMute = new AppleButton
             {
                 Text = "靜音",
-                Location = new Point(14, 118),
-                Size = new Size(156, 36),
-                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                Height = 36,
                 Theme = _theme
+            };
+
+            card.Resize += (s, e) =>
+            {
+                int w = card.ClientSize.Width;
+                int pad = 14;
+                lblPct.Location = new Point(w - pad - lblPct.Width, 13);
+                // AppleSlider has 12px internal thumb padding on each side, so align track edges exactly with pad
+                int sPad = Math.Max(2, pad - 12);
+                slider.Location = new Point(sPad, 72);
+                slider.Width = Math.Max(60, w - sPad * 2);
+                btnMute.Location = new Point(pad, 118);
+                btnMute.Width = Math.Max(60, w - pad * 2);
             };
 
             slider.ValueChanged += (s, e) =>
