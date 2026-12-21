@@ -15,6 +15,7 @@
 
 | 分類 | 調高 (+5%) | 調低 (-5%) | 一鍵靜音 | 預設自動歸類 |
 | :--- | :---: | :---: | :---: | :--- |
+| **全域音量** | `Ctrl + Num+` | `Ctrl + Num-` | `Ctrl + Num0` | Windows 系統預設主輸出裝置 |
 | **遊戲** | `Ctrl + Num4` | `Ctrl + Num1` | `Ctrl + Num7` | 所有其他遊戲與發聲程式 |
 | **媒體** | `Ctrl + Num5` | `Ctrl + Num2` | `Ctrl + Num8` | Chrome / Edge / Firefox / Brave / Spotify / PotPlayer / VLC 等 |
 | **聊天** | `Ctrl + Num6` | `Ctrl + Num3` | `Ctrl + Num9` | Discord / LINE / TeamSpeak / Teams / Zoom 等 |

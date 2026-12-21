@@ -256,12 +256,44 @@ namespace AppVolumeHotkeys
             [PreserveSig] int Item(uint nDevice, out IMMDevice ppDevice);
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PROPERTYKEY { public Guid fmtid; public uint pid; }
+
+        [StructLayout(LayoutKind.Explicit)]
+        private struct PROPVARIANT { [FieldOffset(0)] public ushort vt; [FieldOffset(8)] public IntPtr pwszVal; }
+
+        [Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IPropertyStore
+        {
+            [PreserveSig] int GetCount(out uint cProps);
+            [PreserveSig] int GetAt(uint iProp, out PROPERTYKEY pkey);
+            [PreserveSig] int GetValue(ref PROPERTYKEY key, out PROPVARIANT pv);
+        }
+
         [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         private interface IMMDevice
         {
             [PreserveSig] int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
-            [PreserveSig] int OpenPropertyStore(int stgmAccess, out IntPtr ppProperties);
+            [PreserveSig] int OpenPropertyStore(int stgmAccess, out IPropertyStore ppProperties);
             [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string ppstrId);
+        }
+
+        [Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IAudioEndpointVolume
+        {
+            int RegisterControlChangeNotify(IntPtr pNotify);
+            int UnregisterControlChangeNotify(IntPtr pNotify);
+            int GetChannelCount(out int pnChannelCount);
+            int SetMasterVolumeLevel(float fLevelDB, ref Guid pguidEventContext);
+            [PreserveSig] int SetMasterVolumeLevelScalar(float fLevel, ref Guid pguidEventContext);
+            int GetMasterVolumeLevel(out float pfLevelDB);
+            [PreserveSig] int GetMasterVolumeLevelScalar(out float pfLevel);
+            int SetChannelVolumeLevel(uint nChannel, float fLevelDB, ref Guid pguidEventContext);
+            int SetChannelVolumeLevelScalar(uint nChannel, float fLevel, ref Guid pguidEventContext);
+            int GetChannelVolumeLevel(uint nChannel, out float pfLevelDB);
+            int GetChannelVolumeLevelScalar(uint nChannel, out float pfLevel);
+            [PreserveSig] int SetMute(bool bMute, ref Guid pguidEventContext);
+            [PreserveSig] int GetMute(out bool pbMute);
         }
 
         [Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -418,6 +450,96 @@ namespace AppVolumeHotkeys
             }
             finally { ReleaseAll(raw); }
             return map.Values.OrderBy(x => x.ProcessName, StringComparer.OrdinalIgnoreCase).ToList();
+        }
+
+        public class MasterInfo
+        {
+            public bool Available;
+            public string DeviceName = "系統主輸出";
+            public int VolumePercent;
+            public bool IsMuted;
+        }
+
+        private static string GetDeviceFriendlyName(IMMDevice dev)
+        {
+            IPropertyStore store;
+            if (dev.OpenPropertyStore(0, out store) != 0 || store == null) return "系統主輸出";
+            try
+            {
+                var key = new PROPERTYKEY { fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), pid = 14 };
+                PROPVARIANT pv;
+                if (store.GetValue(ref key, out pv) == 0 && pv.vt == 31 && pv.pwszVal != IntPtr.Zero)
+                    return Marshal.PtrToStringUni(pv.pwszVal) ?? "系統主輸出";
+                return "系統主輸出";
+            }
+            finally { Marshal.ReleaseComObject(store); }
+        }
+
+        public static MasterInfo GetMasterVolume()
+        {
+            var info = new MasterInfo();
+            IMMDeviceEnumerator enumerator = null;
+            IMMDevice dev = null;
+            try
+            {
+                enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumerator());
+                if (enumerator.GetDefaultAudioEndpoint(0, 1, out dev) != 0 || dev == null) return info;
+                info.DeviceName = GetDeviceFriendlyName(dev);
+                Guid iidVol = typeof(IAudioEndpointVolume).GUID;
+                object oVol;
+                if (dev.Activate(ref iidVol, 23, IntPtr.Zero, out oVol) == 0 && oVol != null)
+                {
+                    var epv = (IAudioEndpointVolume)oVol;
+                    try
+                    {
+                        float level; bool muted;
+                        epv.GetMasterVolumeLevelScalar(out level);
+                        epv.GetMute(out muted);
+                        info.Available = true;
+                        info.VolumePercent = (int)Math.Round(level * 100f);
+                        info.IsMuted = muted;
+                    }
+                    finally { Marshal.ReleaseComObject(epv); }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (dev != null) Marshal.ReleaseComObject(dev);
+                if (enumerator != null) Marshal.ReleaseComObject(enumerator);
+            }
+            return info;
+        }
+
+        public static void SetMasterVolume(int volumePercent, bool isMuted)
+        {
+            IMMDeviceEnumerator enumerator = null;
+            IMMDevice dev = null;
+            try
+            {
+                enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumerator());
+                if (enumerator.GetDefaultAudioEndpoint(0, 1, out dev) != 0 || dev == null) return;
+                Guid iidVol = typeof(IAudioEndpointVolume).GUID;
+                object oVol;
+                if (dev.Activate(ref iidVol, 23, IntPtr.Zero, out oVol) == 0 && oVol != null)
+                {
+                    var epv = (IAudioEndpointVolume)oVol;
+                    try
+                    {
+                        Guid ctx = Guid.Empty;
+                        float scalar = Math.Max(0, Math.Min(100, volumePercent)) / 100f;
+                        epv.SetMasterVolumeLevelScalar(scalar, ref ctx);
+                        epv.SetMute(isMuted, ref ctx);
+                    }
+                    finally { Marshal.ReleaseComObject(epv); }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (dev != null) Marshal.ReleaseComObject(dev);
+                if (enumerator != null) Marshal.ReleaseComObject(enumerator);
+            }
         }
 
         public static void SetProcessAudio(string processName, int volumePercent, bool isMuted)
@@ -1154,6 +1276,15 @@ namespace AppVolumeHotkeys
         private readonly AppleSegmented _themeSegment;
         private readonly AppleButton _btnRefresh;
 
+        private readonly Panel _masterContainer;
+        private readonly AppleCard _masterCard;
+        private readonly Label _masterTitleLabel;
+        private readonly Label _masterDeviceLabel;
+        private readonly Label _masterPctLabel;
+        private readonly AppleSlider _masterSlider;
+        private readonly AppleButton _masterMuteBtn;
+        private bool _masterMuted = false;
+
         private readonly Panel _cardsContainer;
         private readonly AppleScrollPanel _appsScrollPanel;
         private readonly Label _listHeaderLabel;
@@ -1169,6 +1300,9 @@ namespace AppVolumeHotkeys
         private readonly AutoResetEvent _audioWorkerSignal = new AutoResetEvent(false);
         private AudioGroup? _queuedGroup = null;
         private int _queuedVolume = 0;
+        private bool _hasQueuedMaster = false;
+        private int _queuedMasterVol = 0;
+        private bool _queuedMasterMute = false;
         private volatile bool _workerRunning = true;
         private bool _updatingUi = false;
 
@@ -1179,8 +1313,8 @@ namespace AppVolumeHotkeys
             _theme = _cfg.DarkMode ? ThemePalette.Dark() : ThemePalette.Light();
 
             this.Text = "快捷聲源混音器";
-            this.Size = new Size(640, 560);
-            this.MinimumSize = new Size(600, 480);
+            this.Size = new Size(650, 650);
+            this.MinimumSize = new Size(600, 560);
             this.StartPosition = FormStartPosition.CenterScreen;
             this.DoubleBuffered = true;
             this.Font = new Font("Microsoft JhengHei UI", 9.5f);
@@ -1195,16 +1329,36 @@ namespace AppVolumeHotkeys
                     if (!_workerRunning) break;
                     while (_workerRunning)
                     {
-                        AudioGroup? grp;
-                        int val;
+                        AudioGroup? grp = null;
+                        int val = 0;
+                        bool doMaster = false;
+                        int mVol = 0;
+                        bool mMute = false;
+
                         lock (_audioWorkerLock)
                         {
-                            grp = _queuedGroup;
-                            val = _queuedVolume;
-                            _queuedGroup = null;
+                            if (_hasQueuedMaster)
+                            {
+                                doMaster = true;
+                                mVol = _queuedMasterVol;
+                                mMute = _queuedMasterMute;
+                                _hasQueuedMaster = false;
+                            }
+                            else if (_queuedGroup.HasValue)
+                            {
+                                grp = _queuedGroup;
+                                val = _queuedVolume;
+                                _queuedGroup = null;
+                            }
                         }
-                        if (!grp.HasValue) break;
-                        try { _onGroupControl(grp.Value, 0, false, val); } catch { }
+
+                        if (!doMaster && !grp.HasValue) break;
+                        try
+                        {
+                            if (doMaster) AudioSessionEngine.SetMasterVolume(mVol, mMute);
+                            else if (grp.HasValue) _onGroupControl(grp.Value, 0, false, val);
+                        }
+                        catch { }
                     }
                 }
             });
@@ -1258,8 +1412,99 @@ namespace AppVolumeHotkeys
                 _themeSegment.Location = new Point(_btnRefresh.Left - _themeSegment.Width - 10, 20);
             };
 
+            // Master Global Volume Bar
+            _masterContainer = new Panel { Dock = DockStyle.Top, Height = 86, Padding = new Padding(20, 4, 20, 8) };
+            _masterCard = new AppleCard { Dock = DockStyle.Fill, Radius = 16, Theme = _theme };
+            _masterTitleLabel = new Label
+            {
+                Text = "全域音量",
+                Font = new Font("Microsoft JhengHei UI", 11.5f, FontStyle.Bold),
+                ForeColor = Color.FromArgb(255, 159, 10),
+                BackColor = Color.Transparent,
+                Location = new Point(16, 12),
+                AutoSize = true
+            };
+            _masterDeviceLabel = new Label
+            {
+                Text = "Ctrl + Num+ / Num- · Num0 靜音",
+                Font = new Font("Microsoft JhengHei UI", 8f),
+                BackColor = Color.Transparent,
+                Location = new Point(16, 40),
+                Size = new Size(210, 20)
+            };
+            _masterSlider = new AppleSlider
+            {
+                Location = new Point(228, 20),
+                Size = new Size(210, 34),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                AccentColor = Color.FromArgb(255, 159, 10),
+                Theme = _theme
+            };
+            _masterPctLabel = new Label
+            {
+                Text = "--%",
+                Font = new Font("Microsoft JhengHei UI", 11f, FontStyle.Bold),
+                BackColor = Color.Transparent,
+                Location = new Point(444, 24),
+                Size = new Size(58, 24),
+                TextAlign = ContentAlignment.MiddleRight,
+                Anchor = AnchorStyles.Top | AnchorStyles.Right
+            };
+            _masterMuteBtn = new AppleButton
+            {
+                Text = "靜音",
+                Location = new Point(510, 19),
+                Size = new Size(78, 34),
+                Anchor = AnchorStyles.Top | AnchorStyles.Right,
+                Theme = _theme
+            };
+
+            _masterSlider.ValueChanged += (s, e) =>
+            {
+                if (_updatingUi) return;
+                int v = _masterSlider.Value;
+                if (v > 0 && _masterMuted) _masterMuted = false;
+                _masterPctLabel.Text = v + "%";
+                _masterPctLabel.ForeColor = _theme.Label;
+                _masterMuteBtn.Text = "靜音";
+                _masterMuteBtn.IsDestructive = false;
+                _masterMuteBtn.Invalidate();
+                lock (_audioWorkerLock)
+                {
+                    _hasQueuedMaster = true;
+                    _queuedMasterVol = v;
+                    _queuedMasterMute = false;
+                }
+                _audioWorkerSignal.Set();
+            };
+
+            _masterMuteBtn.Click += (s, e) =>
+            {
+                _masterMuted = !_masterMuted;
+                int v = _masterSlider.Value;
+                _masterPctLabel.Text = _masterMuted ? "靜音" : (v + "%");
+                _masterPctLabel.ForeColor = _masterMuted ? _theme.RedFill : _theme.Label;
+                _masterMuteBtn.Text = _masterMuted ? "取消靜音" : "靜音";
+                _masterMuteBtn.IsDestructive = _masterMuted;
+                _masterMuteBtn.Invalidate();
+                lock (_audioWorkerLock)
+                {
+                    _hasQueuedMaster = true;
+                    _queuedMasterVol = v;
+                    _queuedMasterMute = _masterMuted;
+                }
+                _audioWorkerSignal.Set();
+            };
+
+            _masterCard.Controls.Add(_masterTitleLabel);
+            _masterCard.Controls.Add(_masterDeviceLabel);
+            _masterCard.Controls.Add(_masterSlider);
+            _masterCard.Controls.Add(_masterPctLabel);
+            _masterCard.Controls.Add(_masterMuteBtn);
+            _masterContainer.Controls.Add(_masterCard);
+
             // 3 Group Cards
-            _cardsContainer = new Panel { Dock = DockStyle.Top, Height = 192, Padding = new Padding(14, 6, 14, 10) };
+            _cardsContainer = new Panel { Dock = DockStyle.Top, Height = 192, Padding = new Padding(14, 4, 14, 10) };
             var grid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1 };
             grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33f));
             grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33f));
@@ -1286,6 +1531,7 @@ namespace AppVolumeHotkeys
             this.Controls.Add(_appsScrollPanel);
             this.Controls.Add(listTitleBar);
             this.Controls.Add(_cardsContainer);
+            this.Controls.Add(_masterContainer);
             this.Controls.Add(_headerPanel);
 
             this.HandleCreated += (s, e) => UpdateTitleBarTheme();
@@ -1432,6 +1678,12 @@ namespace AppVolumeHotkeys
             this.BackColor = _theme.BgGrouped;
             this.ForeColor = _theme.Label;
             _headerPanel.BackColor = _theme.BgGrouped;
+            _masterContainer.BackColor = _theme.BgGrouped;
+            _masterCard.Theme = _theme; _masterCard.Invalidate();
+            _masterSlider.Theme = _theme; _masterSlider.Invalidate();
+            _masterDeviceLabel.ForeColor = _theme.LabelSecondary;
+            _masterPctLabel.ForeColor = _masterMuted ? _theme.RedFill : _theme.Label;
+            _masterMuteBtn.Theme = _theme; _masterMuteBtn.Invalidate();
             _cardsContainer.BackColor = _theme.BgGrouped;
             _appsScrollPanel.BackColor = _theme.BgGrouped;
             _appsScrollPanel.ContentPanel.BackColor = _theme.BgGrouped;
@@ -1462,6 +1714,19 @@ namespace AppVolumeHotkeys
             _updatingUi = true;
             try
             {
+                var master = AudioSessionEngine.GetMasterVolume();
+                if (master.Available)
+                {
+                    _masterMuted = master.IsMuted;
+                    _masterSlider.Enabled = true;
+                    _masterSlider.SetValue(master.VolumePercent, false);
+                    _masterPctLabel.Text = master.IsMuted ? "靜音" : (master.VolumePercent + "%");
+                    _masterPctLabel.ForeColor = master.IsMuted ? _theme.RedFill : _theme.Label;
+                    _masterMuteBtn.Text = master.IsMuted ? "取消靜音" : "靜音";
+                    _masterMuteBtn.IsDestructive = master.IsMuted;
+                    _masterMuteBtn.Invalidate();
+                }
+
                 var apps = AudioSessionEngine.GetActiveApps(_cfg);
 
                 foreach (AudioGroup g in new[] { AudioGroup.Game, AudioGroup.Media, AudioGroup.Chat })
@@ -1611,6 +1876,23 @@ namespace AppVolumeHotkeys
             base.Dispose(disposing);
         }
 
+        public void SyncMasterAnimated(int pct, bool muted)
+        {
+            _updatingUi = true;
+            try
+            {
+                _masterMuted = muted;
+                _masterSlider.Enabled = true;
+                _masterSlider.SetValue(pct, true);
+                _masterPctLabel.Text = muted ? "靜音" : (pct + "%");
+                _masterPctLabel.ForeColor = muted ? _theme.RedFill : _theme.Label;
+                _masterMuteBtn.Text = muted ? "取消靜音" : "靜音";
+                _masterMuteBtn.IsDestructive = muted;
+                _masterMuteBtn.Invalidate();
+            }
+            finally { _updatingUi = false; }
+        }
+
         public void SyncGroupAnimated(AudioGroup group, int pct, bool muted)
         {
             if (!_sliders.ContainsKey(group)) return;
@@ -1669,7 +1951,10 @@ namespace AppVolumeHotkeys
                 Tuple.Create(6, 0x68u, "Ctrl + Num8 (媒體靜音)"),
                 Tuple.Create(7, 0x66u, "Ctrl + Num6 (聊天+)"),
                 Tuple.Create(8, 0x63u, "Ctrl + Num3 (聊天-)"),
-                Tuple.Create(9, 0x69u, "Ctrl + Num9 (聊天靜音)")
+                Tuple.Create(9, 0x69u, "Ctrl + Num9 (聊天靜音)"),
+                Tuple.Create(10, 0x6Bu, "Ctrl + Num+ (全域+)"),
+                Tuple.Create(11, 0x6Du, "Ctrl + Num- (全域-)"),
+                Tuple.Create(12, 0x60u, "Ctrl + Num0 (全域靜音)")
             };
             foreach (var item in map)
             {
@@ -1703,9 +1988,15 @@ namespace AppVolumeHotkeys
         private const string StartupRegKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
         private const string AppName = "AppVolumeHotkeys";
 
+        private static readonly Color MasterColor = Color.FromArgb(255, 159, 10);
         private static readonly Color GameColor = Color.FromArgb(10, 132, 255);
         private static readonly Color MediaColor = Color.FromArgb(48, 209, 88);
         private static readonly Color ChatColor = Color.FromArgb(167, 139, 250);
+
+        private readonly GroupCache _masterCache = new GroupCache();
+        private bool _hkHasMasterWrite = false;
+        private int _hkMasterVol = 0;
+        private bool _hkMasterMute = false;
 
         private class GroupCache
         {
@@ -1744,26 +2035,43 @@ namespace AppVolumeHotkeys
                     if (!_hkWorkerRunning) break;
                     while (_hkWorkerRunning)
                     {
+                        bool doMaster = false;
+                        int mVol = 0;
+                        bool mMute = false;
                         KeyValuePair<AudioGroup, Tuple<int, bool>>? work = null;
                         lock (_hkWorkerLock)
                         {
-                            if (_hkPendingWrites.Count > 0)
+                            if (_hkHasMasterWrite)
+                            {
+                                doMaster = true;
+                                mVol = _hkMasterVol;
+                                mMute = _hkMasterMute;
+                                _hkHasMasterWrite = false;
+                            }
+                            else if (_hkPendingWrites.Count > 0)
                             {
                                 var first = _hkPendingWrites.First();
                                 work = first;
                                 _hkPendingWrites.Remove(first.Key);
                             }
                         }
-                        if (!work.HasValue) break;
+                        if (!doMaster && !work.HasValue) break;
                         try
                         {
-                            var grp = work.Value.Key;
-                            int targetVol = work.Value.Value.Item1;
-                            bool targetMute = work.Value.Value.Item2;
-                            var res = AudioSessionEngine.AdjustGroup(_cfg, grp, 0, false, targetVol);
-                            if (res.HasApps && res.IsMuted != targetMute)
+                            if (doMaster)
                             {
-                                AudioSessionEngine.AdjustGroup(_cfg, grp, 0, true, null);
+                                AudioSessionEngine.SetMasterVolume(mVol, mMute);
+                            }
+                            else
+                            {
+                                var grp = work.Value.Key;
+                                int targetVol = work.Value.Value.Item1;
+                                bool targetMute = work.Value.Value.Item2;
+                                var res = AudioSessionEngine.AdjustGroup(_cfg, grp, 0, false, targetVol);
+                                if (res.HasApps && res.IsMuted != targetMute)
+                                {
+                                    AudioSessionEngine.AdjustGroup(_cfg, grp, 0, true, null);
+                                }
                             }
                         }
                         catch { }
@@ -1837,6 +2145,7 @@ namespace AppVolumeHotkeys
                 if (File.Exists(path)) Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
             };
 
+            var k0 = new ToolStripMenuItem("全域：Ctrl + Num+ / Num- (Num0 靜音)") { Enabled = false };
             var k1 = new ToolStripMenuItem("遊戲：Ctrl + Num4 / Num1 (Num7 靜音)") { Enabled = false };
             var k2 = new ToolStripMenuItem("媒體：Ctrl + Num5 / Num2 (Num8 靜音)") { Enabled = false };
             var k3 = new ToolStripMenuItem("聊天：Ctrl + Num6 / Num3 (Num9 靜音)") { Enabled = false };
@@ -1874,6 +2183,7 @@ namespace AppVolumeHotkeys
             menu.Items.Add(openItem);
             menu.Items.Add(showcaseItem);
             menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(k0);
             menu.Items.Add(k1);
             menu.Items.Add(k2);
             menu.Items.Add(k3);
@@ -1898,7 +2208,45 @@ namespace AppVolumeHotkeys
                 case 7: HandleHotkeyFast(AudioGroup.Chat, +_cfg.Step, false); break;
                 case 8: HandleHotkeyFast(AudioGroup.Chat, -_cfg.Step, false); break;
                 case 9: HandleHotkeyFast(AudioGroup.Chat, 0, true); break;
+                case 10: HandleMasterHotkeyFast(+_cfg.Step, false); break;
+                case 11: HandleMasterHotkeyFast(-_cfg.Step, false); break;
+                case 12: HandleMasterHotkeyFast(0, true); break;
             }
+        }
+
+        private void HandleMasterHotkeyFast(int delta, bool toggleMute)
+        {
+            if ((DateTime.UtcNow - _masterCache.LastSynced).TotalSeconds > 2.0)
+            {
+                var snap = AudioSessionEngine.GetMasterVolume();
+                _masterCache.HasApps = snap.Available;
+                _masterCache.VolumePercent = snap.VolumePercent;
+                _masterCache.IsMuted = snap.IsMuted;
+                _masterCache.AppNamesText = snap.DeviceName;
+            }
+            _masterCache.LastSynced = DateTime.UtcNow;
+            if (!_masterCache.HasApps) return;
+
+            if (toggleMute)
+            {
+                _masterCache.IsMuted = !_masterCache.IsMuted;
+            }
+            else
+            {
+                _masterCache.VolumePercent = Math.Max(0, Math.Min(100, _masterCache.VolumePercent + delta));
+                if (delta > 0 && _masterCache.IsMuted) _masterCache.IsMuted = false;
+            }
+
+            _osd.ShowGroupVolume("全域音量", _masterCache.AppNamesText, _masterCache.VolumePercent, _masterCache.IsMuted, MasterColor);
+            if (_mixer.Visible) _mixer.SyncMasterAnimated(_masterCache.VolumePercent, _masterCache.IsMuted);
+
+            lock (_hkWorkerLock)
+            {
+                _hkHasMasterWrite = true;
+                _hkMasterVol = _masterCache.VolumePercent;
+                _hkMasterMute = _masterCache.IsMuted;
+            }
+            _hkWorkerSignal.Set();
         }
 
         private void HandleHotkeyFast(AudioGroup group, int delta, bool toggleMute)
