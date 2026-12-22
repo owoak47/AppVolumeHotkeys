@@ -442,6 +442,32 @@ namespace AppVolumeHotkeys
             foreach (var s in sessions) { try { Marshal.ReleaseComObject(s.ComOwner); } catch { } }
         }
 
+        public static Dictionary<string, SessionInfo> GetActiveAppsByInstance(AppConfig cfg)
+        {
+            var raw = CollectSessions();
+            var map = new Dictionary<string, SessionInfo>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                foreach (var s in raw.OrderByDescending(x => x.State))
+                {
+                    // key by process name (case-insensitive)
+                    if (map.ContainsKey(s.ProcessName)) continue;
+                    float v = 1f; bool m = false;
+                    s.Volume.GetMasterVolume(out v);
+                    s.Volume.GetMute(out m);
+                    map[s.ProcessName] = new SessionInfo
+                    {
+                        ProcessName = s.ProcessName,
+                        VolumePercent = (int)Math.Round(v * 100f),
+                        IsMuted = m,
+                        Group = cfg.GetGroup(s.ProcessName)
+                    };
+                }
+            }
+            finally { ReleaseAll(raw); }
+            return map;
+        }
+
         public static List<SessionInfo> GetActiveApps(AppConfig cfg)
         {
             var raw = CollectSessions();
@@ -2381,6 +2407,62 @@ namespace AppVolumeHotkeys
             };
             _hotkeys = new HotkeyWindow { OnHotkey = HandleHotkey };
             var failed = _hotkeys.RegisterAll();
+
+            // Dedicated MTA background watcher: auto-apply track volume/mute to newly launched apps
+            var newAppWatcher = new Thread(() =>
+            {
+                var knownApps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                bool initialized = false;
+                while (_hkWorkerRunning)
+                {
+                    Thread.Sleep(750);
+                    if (!_hkWorkerRunning) break;
+                    try
+                    {
+                        var current = AudioSessionEngine.GetActiveAppsByInstance(_cfg);
+                        bool listChanged = false;
+
+                        foreach (var kv in current)
+                        {
+                            string pName = kv.Key;
+                            var info = kv.Value;
+                            if (!knownApps.Contains(pName))
+                            {
+                                knownApps.Add(pName);
+                                if (initialized) listChanged = true;
+
+                                // Auto-sync new app (or out-of-sync app on first detect) to its group's remembered volume & mute
+                                int targetVol = _cfg.GroupVolumes[info.Group];
+                                bool targetMute = _cfg.GroupMutes[info.Group];
+                                if (Math.Abs(info.VolumePercent - targetVol) > 1 || info.IsMuted != targetMute)
+                                {
+                                    AudioSessionEngine.SetProcessAudio(pName, targetVol, targetMute);
+                                    listChanged = true;
+                                }
+                            }
+                        }
+
+                        // Remove closed apps so re-launching them later will auto-sync again
+                        var closed = knownApps.Where(k => !current.ContainsKey(k)).ToList();
+                        if (closed.Count > 0)
+                        {
+                            foreach (var c in closed) knownApps.Remove(c);
+                            if (initialized) listChanged = true;
+                        }
+
+                        initialized = true;
+
+                        if (listChanged && _mixer.Visible && !_mixer.IsDisposed && _mixer.IsHandleCreated)
+                        {
+                            _mixer.BeginInvoke((Action)(() => _mixer.RefreshData()));
+                        }
+                    }
+                    catch { }
+                }
+            });
+            newAppWatcher.IsBackground = true;
+            newAppWatcher.SetApartmentState(ApartmentState.MTA);
+            newAppWatcher.Start();
 
             // Dedicated MTA background Auto Peak Limiter (checks every 35ms, <0.1% CPU)
             var limiterThread = new Thread(() =>
